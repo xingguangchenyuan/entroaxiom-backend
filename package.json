@@ -11,6 +11,7 @@
     "build": "tsc -p tsconfig.json",
     "start": "node dist/server.js",
     "dev": "tsx watch src/server.ts",
+    "dev:local": "tsx src/scripts/dev-local.ts",
     "migrate": "tsx src/scripts/migrate.ts",
     "admin:init": "tsx src/scripts/create-admin.ts",
     "admin:password": "tsx src/scripts/new-password.ts",

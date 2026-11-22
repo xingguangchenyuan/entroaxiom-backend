@@ -244,6 +244,40 @@ export interface PublicationChecksTable {
   created_at: Timestamp;
 }
 
+/** 前台访客会员：邮箱按小写唯一，口令是 Argon2id 哈希，绝不返回给接口。 */
+export interface MembersTable {
+  id: Generated<string>;
+  email: string;
+  password_hash: string;
+  nickname: string;
+  avatar: string | null;
+  created_at: Timestamp;
+  updated_at: Timestamp;
+  last_login_at: Timestamp | null;
+  disabled_at: Timestamp | null;
+}
+
+/** 会员会话：库里只有 token 的 sha256，明文只存在于 HttpOnly cookie。 */
+export interface MemberSessionsTable {
+  id: Generated<string>;
+  token_hash: string;
+  member_id: string;
+  expires_at: Timestamp;
+  last_seen_at: Timestamp;
+  revoked_at: Timestamp | null;
+  created_ip_hash: string | null;
+  user_agent: string | null;
+  created_at: Timestamp;
+}
+
+/** 会员收藏：主键三元组保证重复收藏幂等；resource_id 是文章 slug / 文件 id。 */
+export interface MemberFavoritesTable {
+  member_id: string;
+  resource_type: "essay" | "note" | "shelf" | "file";
+  resource_id: string;
+  created_at: Timestamp;
+}
+
 export interface SchemaMigrationsTable {
   version: string;
   checksum: string;
@@ -267,6 +301,9 @@ export interface Database {
   imports: ImportsTable;
   import_assets: ImportAssetsTable;
   publication_checks: PublicationChecksTable;
+  members: MembersTable;
+  member_sessions: MemberSessionsTable;
+  member_favorites: MemberFavoritesTable;
   schema_migrations: SchemaMigrationsTable;
 }
 

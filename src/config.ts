@@ -17,6 +17,9 @@ export interface AppConfig {
   sessionSecret: string;
   sessionTtlHours: number;
   sessionIdleHours: number;
+  /** 前台会员会话的 cookie 名，与后台 sid 分开：两套身份互不覆盖。 */
+  memberSessionCookieName: string;
+  memberSessionTtlHours: number;
   passwordHashMemoryKib: number;
   uploadRoot: string;
   importRoot: string;
@@ -177,6 +180,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, cwd: string = p
     sessionSecret: sessionSecret ?? DEV_SESSION_SECRET,
     sessionTtlHours: readInt(env, "SESSION_TTL_HOURS", 168, problems, 1, 24 * 365),
     sessionIdleHours: readInt(env, "SESSION_IDLE_HOURS", 24, problems, 1, 24 * 365),
+    memberSessionCookieName: readString(env, "MEMBER_SESSION_COOKIE_NAME") ?? "mid",
+    // 前台会员 30 天免登录；跟后台会话（7 天 + 24 小时空闲）互相独立
+    memberSessionTtlHours: readInt(env, "MEMBER_SESSION_TTL_HOURS", 720, problems, 1, 24 * 365),
     passwordHashMemoryKib: readInt(env, "PASSWORD_HASH_MEMORY_KIB", 65536, problems, 8192, 1_048_576),
     uploadRoot: resolvePath(cwd, readString(env, "UPLOAD_ROOT") ?? "./var/uploads"),
     importRoot: resolvePath(cwd, readString(env, "IMPORT_ROOT") ?? "./var/imports"),

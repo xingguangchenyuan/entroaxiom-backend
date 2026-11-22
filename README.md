@@ -6,7 +6,7 @@
 ![TypeScript](https://img.shields.io/badge/typescript-5.9-3178c6)
 ![Fastify](https://img.shields.io/badge/fastify-5-000000)
 ![PostgreSQL](https://img.shields.io/badge/postgresql-16-336791)
-![Tests](https://img.shields.io/badge/tests-21%20unit%20%2B%2063%20integration-brightgreen)
+![Tests](https://img.shields.io/badge/tests-43%20unit%20%2B%2078%20integration-brightgreen)
 
 ## 三个仓库
 
@@ -24,6 +24,7 @@
 - **版本**：手动保存、发布、导入覆盖、历史恢复各留一份版本，可回滚到任意一版。
 - **文件**：公开/私密两种可见性，引用追踪；发布时逐个决定私密资源 `keep-private` / `copy-public` / `make-public`。
 - **留言**：IP 只存 HMAC 哈希，滑动窗口限流 + 规则命中审核，站长回复。
+- **前台会员**：邮箱注册 / 登录 / 登出 / 改资料，独立于后台会话的 30 天 HttpOnly cookie；收藏文章、笔记、书影音与公开文件，并提供批量收藏计数。
 - **导入导出**：ZIP/Markdown 导入（沙箱解压、冲突预演），md/zip 导出（含引用资源与清单）。
 - **运维**：`/healthz`、`/readyz`、每日 `pg_dump` 备份脚本、systemd 单元、Nginx 配置。
 
@@ -43,14 +44,14 @@ src/
   context.ts          请求无关的运行时上下文（config/db/pool/logger）
   http/               信封、错误码、字段校验、二进制响应、multipart 读取
   plugins/            errors / auth / multipart / security / static
-  routes/public/      公开路由（无鉴权）
+  routes/public/      公开路由（内容只读、留言、会员注册登录与收藏）
   routes/admin/       后台路由（除 login / refresh-token / logout 外都要会话）
-  services/           事务、乐观锁、业务规则都在这一层
-  lib/                crypto / ids / markdown / frontmatter / mime / zip / time / password-policy / rate-limit
+  services/           事务、乐观锁、业务规则都在这一层（含 members / favorites）
+  lib/                crypto / ids / markdown / frontmatter / mime / zip / time / password-policy / member-policy / rate-limit
   db/                 Kysely 表类型、连接、迁移器、SQL 迁移
-  scripts/            migrate.ts、create-admin.ts、new-password.ts
-tests/unit/           纯函数测试（21 条）
-tests/integration/    PGlite 起的真 PostgreSQL + 真 HTTP 验收（63 条）
+  scripts/            migrate.ts、create-admin.ts、new-password.ts、dev-local.ts（本地联调）
+tests/unit/           纯函数测试（43 条）
+tests/integration/    PGlite 起的真 PostgreSQL + 真 HTTP 验收（78 条，3 条需真实 PostgreSQL 的并发用例默认跳过）
 deploy/               nginx / systemd / logrotate / 备份与恢复演练
 docs/                 部署手册、验收清单、上线记录
 ```
@@ -72,11 +73,20 @@ npm run build && npm start                 # 生产：node dist/server.js
 - 口令必须 **8–18 位、至少两类字符**——后台登录页有前端校验，超长口令接口能登但网页提交不上去，所以用 `admin:password` 生成。
 - 2C2G 机器上用 `node --max-old-space-size=384 dist/server.js`。
 
+只想先联调前端、不想装 PostgreSQL：
+
+```bash
+npm run dev:local     # PGlite 在 5433 起 Postgres 兼容端口，跑迁移，Fastify 起在 8000
+```
+
+脚本自动配好 `PUBLIC_ORIGIN=http://127.0.0.1:5199`（前端站点 dev server）并把 `http://127.0.0.1:8000` 加进 `ALLOWED_ORIGINS`，seed 了管理员与 2 随笔 + 1 笔记 + 1 书影音 + 1 个演示会员；最后打印一行 `dev:local ready http://127.0.0.1:8000`。数据在内存里，`Ctrl+C` 干净退出、下次启动重新 seed。
+
 常用脚本：
 
 | 命令 | 作用 |
 | --- | --- |
-| `npm run dev` | `tsx watch src/server.ts` |
+| `npm run dev` | `tsx watch src/server.ts`（需要真实 PostgreSQL） |
+| `npm run dev:local` | PGlite 本地联调环境（无需 PostgreSQL，端口 5433 / 8000） |
 | `npm run build` / `npm start` | 编译到 `dist/` / 运行编译产物 |
 | `npm run migrate` | 应用 `src/db/migrations/` 下未执行的迁移 |
 | `npm run admin:init` / `npm run admin:password` | 建管理员 / 生成合规口令 |
@@ -96,7 +106,9 @@ npm run build && npm start                 # 生产：node dist/server.js
 | `DATABASE_URL` | PostgreSQL 连接串 | 必填 |
 | `PG_POOL_MAX` | 连接池上限（2C2G 建议 10） | `10` |
 | `SESSION_SECRET` | 会话密钥，≥32 字节 | 必填 |
-| `SESSION_TTL_HOURS` / `SESSION_IDLE_HOURS` | 会话总时长 / 空闲失效 | `168` / `24` |
+| `SESSION_TTL_HOURS` / `SESSION_IDLE_HOURS` | 后台会话总时长 / 空闲失效 | `168` / `24` |
+| `MEMBER_SESSION_COOKIE_NAME` | 前台会员会话 cookie 名（与后台 `sid` 分开） | `mid` |
+| `MEMBER_SESSION_TTL_HOURS` | 前台会员会话时长（小时） | `720`（30 天） |
 | `PASSWORD_HASH_MEMORY_KIB` | Argon2id 内存 | `65536` |
 | `UPLOAD_ROOT` / `IMPORT_ROOT` / `BACKUP_ROOT` | 存储根目录 | `./var/*` |
 | `MAX_BODY_BYTES` / `MAX_FILE_BYTES` | JSON 体积 / 单文件上限 | 2 MB / 50 MB |
@@ -112,7 +124,7 @@ npm run build && npm start                 # 生产：node dist/server.js
 - 字段 camelCase；分页参数是 `page`、`page_size`；日期 `YYYY-MM-DD`；时间为带时区 ISO 8601。
 - 乐观锁：写 JSON 带 `baseRevision`，`DELETE` 带 `If-Match: <revision>`；冲突返回 409 `REVISION_CONFLICT` 且 `data.currentRevision` 给出当前版本，绝不静默覆盖。
 - 删除语义：文章/书架/留言是**硬删除**（不留回收站）；只有 `files` 表有 `deleted_at`。
-- 错误码：`VALIDATION_ERROR`、`INVALID_CREDENTIALS`、`INVALID_REFRESH_TOKEN`、`UNAUTHORIZED`、`SESSION_EXPIRED`、`FORBIDDEN`、`NOT_FOUND`、`REVISION_CONFLICT`、`FILE_IN_USE`、`CONTENT_REJECTED`、`CHECK_EXPIRED`、`CHECK_MISMATCH`、`CONFIRM_REQUIRED`、`DUPLICATE_ID`、`DUPLICATE_RULE`、`NOT_PUBLISHED`、`IMPORT_EXPIRED`、`ARCHIVE_TOO_LARGE`、`ENTRY_UNREADABLE`、`UNSUPPORTED_TYPE`、`FILE_TOO_LARGE`、`RATE_LIMITED`、`INTERNAL_ERROR`。
+- 错误码：`VALIDATION_ERROR`、`INVALID_CREDENTIALS`、`INVALID_REFRESH_TOKEN`、`UNAUTHORIZED`、`SESSION_EXPIRED`、`FORBIDDEN`、`NOT_FOUND`、`REVISION_CONFLICT`、`FILE_IN_USE`、`CONTENT_REJECTED`、`CHECK_EXPIRED`、`CHECK_MISMATCH`、`CONFIRM_REQUIRED`、`DUPLICATE_ID`、`DUPLICATE_RULE`、`EMAIL_TAKEN`、`NOT_PUBLISHED`、`IMPORT_EXPIRED`、`ARCHIVE_TOO_LARGE`、`ENTRY_UNREADABLE`、`UNSUPPORTED_TYPE`、`FILE_TOO_LARGE`、`RATE_LIMITED`、`INTERNAL_ERROR`。
 
 ## 鉴权与安全
 
@@ -123,7 +135,29 @@ npm run build && npm start                 # 生产：node dist/server.js
 - `TRUST_PROXY` 默认 `false`：不在反代后面时打开它，客户端就能伪造 `X-Forwarded-For` 绕过留言/登录限流。
 - 口令 Argon2id；用户不存在时也跑一次假校验，避免用时间差枚举账号。
 - 登录失败限流 10 次/IP/5 分钟；留言 5 次/10 分钟、30 次/天，10 分钟内重复内容直接拒绝。
+- 会员注册限流 5 次/IP/小时（含失败尝试）；会员登录 20 次/IP/10 分钟 + 单邮箱 10 次失败/15 分钟，超限 429 `RATE_LIMITED` 且 `error.details.retryAfter` 给出秒数。
 - 留言 IP 只存 `HMAC-SHA256(IP_HASH_SECRET, ip)`；公开接口不返回邮箱、IP、审核证据。
+
+## 前台会员与收藏
+
+会员与后台管理员是两套完全独立的身份：cookie 默认 `mid`（后台是 `sid`），互不覆盖；会员接口全部在 `/api/public` 下，响应信封与其它接口一致。
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `POST` | `/api/public/auth/register` | `{email, password, nickname?, avatar?}` → 201 `{member}` + Set-Cookie；`avatar` 为七个印记 key 之一，不传则 `null`；重复邮箱 409 `EMAIL_TAKEN` |
+| `POST` | `/api/public/auth/login` | `{email, password}` → 200 `{member}` + Set-Cookie；失败统一 401 `INVALID_CREDENTIALS`（不区分邮箱不存在/口令错误） |
+| `POST` | `/api/public/auth/logout` | 200 `{ok:true}`，清 cookie；未登录、重复登出也是 200 |
+| `GET` | `/api/public/auth/me` | 200 `{member}`；无有效会话 401 `UNAUTHORIZED` |
+| `PATCH` | `/api/public/auth/me` | `{nickname?, avatar?}` → 200 `{member}`；`avatar` 显式传 `null` 清空 |
+| `GET` | `/api/public/favorites` | 200 `{items:[{type,id,createdAt}]}`，新的在前 |
+| `PUT` / `DELETE` | `/api/public/favorites/:type/:id` | 200 `{active:true/false}`，收藏与取消都幂等 |
+| `GET` | `/api/public/favorites/counts?type=essay&ids=a,b,c` | **无需登录**：200 `{counts:{<id>:<n>}}`；`type` 必填、`ids` 最多 60 个，未收藏记 0（纯聚合数字，不含任何会员身份） |
+
+- `member` 形状固定为 `{id, email, nickname, avatar, createdAt}`，`avatar` 是七个印记 key（`sun/moon/mercury/venus/mars/jupiter/saturn`）或 `null`；任何接口都不返回 `password_hash`、会话 token 或 IP。
+- 邮箱 trim + 小写后校验（≤254），唯一性由 `lower(email)` 唯一索引保证；昵称 trim 后 2–24 字符并剥掉控制字符，不传则取邮箱 `@` 前缀前 16 个字符；口令 10–72 位且至少含一个字母与一个数字，Argon2id 存储。
+- 收藏目标必须是**当前公开**的内容：`essay`/`note` 要求 `visibility=public` 且 `status=published`，`shelf` 要求 `publication_status=published` 且 `visibility=public`，`file` 要求 `visibility=public` 且未软删除；不满足一律 404 `NOT_FOUND`。
+- 所有写接口（POST/PUT/PATCH/DELETE）都必须带同源 `Origin`（或 `Referer`）**且** `X-Requested-With: entroaxiom`，否则 403 `FORBIDDEN`；会员 cookie 是 `HttpOnly` + `SameSite=Lax` + `Path=/`，`PUBLIC_ORIGIN` 为 https 时自动加 `Secure`。
+- 本地联调演示账号：管理员 `admin / Admin-Pass-2026`，会员 `demo@entroaxiom.test / Demo-Pass-2026`。
 
 ## 文件
 
@@ -154,15 +188,16 @@ npm run build && npm start                 # 生产：node dist/server.js
 ## 测试
 
 ```bash
-npm test                    # 单元：slug、资源占位符、frontmatter、zip 路径安全、口令策略、限流、LIKE 转义
+npm test                    # 单元：slug、资源占位符、frontmatter、zip 路径安全、口令策略、会员字段规则、限流、LIKE 转义
 npm run test:integration    # 集成：PGlite 起真 PostgreSQL + 真 HTTP 全链路
 npm run typecheck
 ```
 
-- 单元 21 条；集成 63 条（本地 60 通过 / 3 跳过）。
+- 单元 43 条；集成 78 条（本地 75 通过 / 3 跳过）。
+- 会员集成用例覆盖：注册 201 与 HttpOnly+Lax cookie、重复邮箱 409、弱口令 422、Argon2id 哈希不落明文、登录成功/失败、`me` 带与不带 cookie、改昵称/avatar 与非法 avatar 422、登出后 401、收藏 401/增删查/幂等/计数/404、缺 `X-Requested-With` 403、注册限流 429。
 - 跳过的 3 条是**真并发**用例（并发刷新、并发保存同一 revision、并发发布同一 checkId）：`pglite-socket` 只接受单连接，`PG_POOL_MAX` 只能设 1，请求被串行化后测不出竞争，需要 `PG_REAL_INTEGRATION=1 PG_POOL_MAX=5` 且后端是真实 PostgreSQL。
 - 上线前已在生产机（Node 22 + PostgreSQL 16.15）以 `PG_REAL_INTEGRATION=1` 跑完整集成：61/61 通过、0 跳过（当时用例数 61，之后的版本历史用例只在本地跑过）。
-- 覆盖范围：登录/日志与 HttpOnly cookie、草稿不可见→发布可见→撤回消失、409 版本冲突、公开图片与私密 PDF 可见性、`FILE_IN_USE`、留言拦截与公开载荷脱敏、Markdown/zip 导出、发布资源决策、版本历史与恢复、日期列时区、越界分页、ZIP 嵌套引用。
+- 覆盖范围：登录/日志与 HttpOnly cookie、草稿不可见→发布可见→撤回消失、409 版本冲突、公开图片与私密 PDF 可见性、`FILE_IN_USE`、留言拦截与公开载荷脱敏、Markdown/zip 导出、发布资源决策、版本历史与恢复、日期列时区、越界分页、ZIP 嵌套引用、前台会员注册/登录/资料/收藏。
 
 ## 部署
 
@@ -202,8 +237,9 @@ npm run typecheck
 2. 把文章可见性改成 public 也要先做一次 `publication-check`（`action:"visibility"`），与后台客户端的调用顺序一致。
 3. 留言被规则命中时，公开 POST 响应统一报 `pending`，避免向试探者暴露规则是否生效；后台能看到真实 `blocked` 与证据。
 4. 限流是进程内滑动窗口（单进程部署够用，键数上限 2 万自动淘汰），重启清零；多实例部署需换 Redis 或数据库计数。
+5. 会员注册的限流按「尝试」计数（重复邮箱与弱口令也消耗配额）；收藏取消不校验目标是否仍公开，内容撤回后用户仍能清掉自己的收藏。
 
-未实现：邮件通知、缩略图、全文检索（方案未要求）。
+未实现：邮件通知、缩略图、全文检索（方案未要求）；会员的找回密码 / 邮箱验证（当前没有发信通道，忘记口令只能由运维处理）。
 
 风险：
 

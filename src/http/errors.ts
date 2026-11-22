@@ -19,6 +19,7 @@ export type ErrorCode =
   | "CONFIRM_REQUIRED"
   | "DUPLICATE_ID"
   | "DUPLICATE_RULE"
+  | "EMAIL_TAKEN"
   | "NOT_PUBLISHED"
   | "IMPORT_EXPIRED"
   | "ARCHIVE_TOO_LARGE"
@@ -93,6 +94,9 @@ export const errors = {
   },
   duplicateRule(): AppError {
     return new AppError(409, "DUPLICATE_RULE", "已存在相同的过滤规则");
+  },
+  emailTaken(): AppError {
+    return new AppError(409, "EMAIL_TAKEN", "这个邮箱已经注册过了，请直接登录");
   },
   notPublished(): AppError {
     return new AppError(404, "NOT_PUBLISHED", "这篇内容还没有发布");
