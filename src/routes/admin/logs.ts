@@ -9,7 +9,7 @@ import {
   logSources,
   securitySummary,
   type LogLevel
-} from "../../services/logs.js";
+} from "../../modules/logs/service.js";
 
 const LEVELS: readonly LogLevel[] = ["debug", "info", "warn", "error"];
 

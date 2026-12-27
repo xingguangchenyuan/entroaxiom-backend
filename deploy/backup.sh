@@ -3,6 +3,8 @@
 #
 #   BACKUP_ROOT/daily/YYYYMMDD-HHMMSS/
 #     database.dump        pg_dump --format=custom
+#     uploads.tsv          与 dump 共用同一数据库快照的文件清单（路径、字节数）
+#     uploads.sha256       源附件逐个计算的校验和，可在快照根目录复核
 #     uploads/public/…     公开上传文件（rsync 镜像）
 #     uploads/private/…    私密上传文件（不要放到任何可公开目录）
 #     manifest.txt         时间戳/库名/PG 版本/源路径/文件数/校验和/结果
@@ -15,9 +17,10 @@
 #   4. 清理按快照目录整体进行：日备保留 7 份、周备保留 4 份。
 #
 # 用法：由 entroaxiom-backup.service 调用（EnvironmentFile=/etc/entroaxiom/api.env），
-#       也可手工执行：sudo -u entroaxiom /srv/entroaxiom/api/deploy/backup.sh
-set -Eeuo pipefail
+#       手工触发：sudo systemctl start entroaxiom-backup.service
+set -euo pipefail
 export LC_ALL=C
+umask 077
 
 : "${DATABASE_URL:?需要 DATABASE_URL（来自 /etc/entroaxiom/api.env）}"
 : "${BACKUP_ROOT:?需要 BACKUP_ROOT（来自 /etc/entroaxiom/api.env）}"
@@ -25,54 +28,105 @@ export LC_ALL=C
 
 KEEP_DAILY="${KEEP_DAILY:-7}"
 KEEP_WEEKLY="${KEEP_WEEKLY:-4}"
+BACKUP_ROOT="$(realpath -m -- "$BACKUP_ROOT")"
 
 STAMP="$(date +%Y%m%d-%H%M%S)"
 DAY_OF_WEEK="$(date +%u)"            # 1..7，周日是 7
 DAILY_DIR="${BACKUP_ROOT}/daily"
 WEEKLY_DIR="${BACKUP_ROOT}/weekly"
 TARGET="${DAILY_DIR}/${STAMP}"
-TMP="${DAILY_DIR}/.tmp-${STAMP}"
+TMP=""
 
 log() { printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
 
-cleanup() {
-  if [ -d "${TMP}" ]; then
+finish() {
+  local rc=$?
+  if [ -n "${TMP}" ] && [ -d "${TMP}" ]; then
     rm -rf "${TMP}"
     log "已清理未完成的临时目录 ${TMP}"
   fi
+  if (( rc != 0 )); then log "备份失败（exit ${rc}）"; fi
 }
-trap 'rc=$?; cleanup; log "备份失败（exit ${rc}），未产生新快照"; exit ${rc}' ERR
-trap 'cleanup' EXIT
+trap finish EXIT
 
+for source in public private; do
+  if [[ ! -d "$UPLOAD_ROOT/$source" || -L "$UPLOAD_ROOT/$source" ]]; then
+    log "上传目录缺失或不是实际目录 $UPLOAD_ROOT/$source"
+    exit 2
+  fi
+done
+if [[ ! "$KEEP_DAILY" =~ ^[1-9][0-9]*$ || ! "$KEEP_WEEKLY" =~ ^[1-9][0-9]*$ ]]; then
+  log "备份保留数量必须为正整数"
+  exit 2
+fi
 mkdir -p "${DAILY_DIR}" "${WEEKLY_DIR}"
 if [ -e "${TARGET}" ]; then
   log "目标快照目录已存在，拒绝覆盖：${TARGET}"
   exit 3
 fi
+TMP="$(mktemp -d "$DAILY_DIR/.tmp-$STAMP-XXXXXXXX")"
 mkdir -p "${TMP}/uploads/public" "${TMP}/uploads/private"
 
 log "开始备份 ${STAMP}"
 
-# 1) 数据库
-DB_NAME="$(printf '%s' "${DATABASE_URL}" | sed -E 's#^[^/]+//[^/]*/##; s#\?.*$##')"
-[ -n "${DB_NAME}" ] || DB_NAME="unknown"
-pg_dump --format=custom --no-owner --no-privileges --file="${TMP}/database.dump" "${DATABASE_URL}"
+# 1) 数据库与附件使用一致的快照。
+# 锁号与 retryStorageCleanups 共用。先等已开始的删除结束，再取快照。
+# pg_dump 结束即提交只读事务，会话锁保留到计算源附件校验和并完成复制。
+UPLOAD_ROOT="$(realpath -- "$UPLOAD_ROOT")"
+export UPLOAD_ROOT
+(
+  cd "$TMP"
+  export BACKUP_PATH_FILTER='
+    NF != 2 || $1 !~ /^(private|public)\/[A-Za-z0-9][A-Za-z0-9._-]*$/ || $2 !~ /^[0-9]+$/ { exit 1 }
+    { print $1 }
+  '
+  # ON_ERROR_STOP 不处理 \! 的退出码。子命令出错即退出，最后一步成功才会生成 database.dump。
+  psql -X -q -v ON_ERROR_STOP=1 "$DATABASE_URL" <<'SQL'
+select pg_advisory_lock(42797, 2) as backup_lock \gset
+begin isolation level repeatable read read only;
+select pg_export_snapshot() as snapshot_id \gset
+\setenv DB_SNAPSHOT :snapshot_id
+\copy (select current_database(), current_setting('server_version')) to 'database.tsv'
+\copy (select (visibility || '/' || storage_key) collate "C" as name, size from files where deleted_at is null order by 1) to 'uploads.tsv'
+\! pg_dump --snapshot="$DB_SNAPSHOT" --format=custom --no-owner --no-privileges --exclude-table-data=public.archive_jobs --file=database.part "$DATABASE_URL"
+\if :SHELL_ERROR
+  \quit
+\endif
+commit;
+\! awk -F '\t' "$BACKUP_PATH_FILTER" uploads.tsv > paths
+\if :SHELL_ERROR
+  \warn 上传文件清单包含非法路径或大小
+  \quit
+\endif
+\! (cd "$UPLOAD_ROOT" && while IFS= read -r p; do test -f "$p" && test ! -L "$p" || exit 1; done) < paths
+\if :SHELL_ERROR
+  \warn 上传文件缺失或类型异常
+  \quit
+\endif
+\! (cd "$UPLOAD_ROOT" && xargs -r -d '\n' sha256sum) < paths > source.sha256
+\if :SHELL_ERROR
+  \quit
+\endif
+\! rsync -a --files-from=paths "$UPLOAD_ROOT/" uploads/ && mv database.part database.dump
+select pg_advisory_unlock(42797, 2) as unlocked \gset
+SQL
+)
 
-# 2) 上传文件：public 与 private 分别镜像到快照内，绝不混放
-if [ -d "${UPLOAD_ROOT}/public" ]; then
-  rsync -a --delete "${UPLOAD_ROOT}/public/" "${TMP}/uploads/public/"
-else
-  log "警告：${UPLOAD_ROOT}/public 不存在，按空目录处理"
-fi
-if [ -d "${UPLOAD_ROOT}/private" ]; then
-  rsync -a --delete "${UPLOAD_ROOT}/private/" "${TMP}/uploads/private/"
-else
-  log "警告：${UPLOAD_ROOT}/private 不存在，按空目录处理"
-fi
-
-# 3) 校验：dump 必须非空且能被 pg_restore 读出目录，sha256 自证完整
-[ -s "${TMP}/database.dump" ] || { log "database.dump 为空"; exit 4; }
+# 2) 核对 dump 和快照内的实体，仅包含快照引用的文件。
+[ -s "${TMP}/database.dump" ] || { log "数据库或附件备份未完成"; exit 4; }
 pg_restore --list "${TMP}/database.dump" > /dev/null
+find "$TMP/uploads" -type f -printf '%P\t%s\n' | sort > "$TMP/copied.tsv"
+if ! cmp -s "$TMP/uploads.tsv" "$TMP/copied.tsv"; then
+  log "上传文件与数据库快照中的路径或大小不一致"
+  exit 4
+fi
+# 3) 把源路径改成相对快照根目录的路径，逐个比对源附件和副本的实际内容。
+sed 's#  #  uploads/#' "$TMP/source.sha256" > "$TMP/uploads.sha256"
+if [[ -s "$TMP/uploads.tsv" ]]; then
+  (cd "$TMP" && sha256sum --check --strict --quiet uploads.sha256)
+fi
+IFS=$'\t' read -r DB_NAME SERVER_VERSION < "$TMP/database.tsv"
+rm "$TMP/paths" "$TMP/copied.tsv" "$TMP/source.sha256" "$TMP/database.tsv"
 PUBLIC_COUNT="$(find "${TMP}/uploads/public" -type f | wc -l | tr -d ' ')"
 PRIVATE_COUNT="$(find "${TMP}/uploads/private" -type f | wc -l | tr -d ' ')"
 DUMP_SHA="$(sha256sum "${TMP}/database.dump" | awk '{print $1}')"
@@ -84,7 +138,7 @@ DUMP_SIZE="$(wc -c < "${TMP}/database.dump" | tr -d ' ')"
   printf 'created_at=%s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
   printf 'database=%s\n' "${DB_NAME}"
   printf 'pg_dump_version=%s\n' "$(pg_dump --version | head -n 1)"
-  printf 'server_version=%s\n' "$(psql "${DATABASE_URL}" -At -c 'show server_version' 2>/dev/null || echo unknown)"
+  printf 'server_version=%s\n' "$SERVER_VERSION"
   printf 'upload_source=%s\n' "${UPLOAD_ROOT}"
   printf 'database_dump_sha256=%s\n' "${DUMP_SHA}"
   printf 'database_dump_bytes=%s\n' "${DUMP_SIZE}"
@@ -93,23 +147,34 @@ DUMP_SIZE="$(wc -c < "${TMP}/database.dump" | tr -d ' ')"
   printf 'result=ok\n'
 } > "${TMP}/manifest.txt"
 
+if find "${BACKUP_ROOT}" \( -name '.env*' -o -name '*.cookie' \) -print -quit | grep -q .; then
+  log "备份目录出现敏感文件，请立即清理"
+  exit 5
+fi
+
 # 5) 原子改名：到这一步才算成功
-mv "${TMP}" "${TARGET}"
+mv -T "${TMP}" "${TARGET}"
 log "快照完成：${TARGET}（库 ${DB_NAME}，dump ${DUMP_SIZE} 字节，公共文件 ${PUBLIC_COUNT}，私密文件 ${PRIVATE_COUNT}）"
 
 # 6) 周备：周日再做一份硬链接副本（不复制数据，旧快照不受影响）
 if [ "${DAY_OF_WEEK}" = "7" ]; then
   WEEKLY_TARGET="${WEEKLY_DIR}/${STAMP}"
   if [ ! -e "${WEEKLY_TARGET}" ]; then
-    rsync -a --link-dest="${TARGET}" "${TARGET}/" "${WEEKLY_TARGET}/"
+    TMP="$(mktemp -d "$WEEKLY_DIR/.tmp-$STAMP-XXXXXXXX")"
+    rsync -a --link-dest="${TARGET}" "${TARGET}/" "${TMP}/"
+    mv -T "${TMP}" "${WEEKLY_TARGET}"
     log "周备完成：${WEEKLY_TARGET}"
   fi
 fi
 
 # 7) 清理：按快照目录整体删除（而不是删目录里的某个文件）
 prune() {
-  local dir="$1" keep="$2"
-  mapfile -t snapshots < <(find "${dir}" -mindepth 1 -maxdepth 1 -type d -name '20*' | sort)
+  local dir="$1" keep="$2" i
+  local -a snapshots
+  mapfile -d '' -t snapshots < <(
+    find "$dir" -mindepth 1 -maxdepth 1 -type d -regextype posix-extended \
+      -regex '.*/20[0-9]{6}-[0-9]{6}' -print0 | sort -z
+  )
   local total="${#snapshots[@]}"
   if [ "${total}" -le "${keep}" ]; then return 0; fi
   local remove_count=$((total - keep))
@@ -120,11 +185,5 @@ prune() {
 }
 prune "${DAILY_DIR}" "${KEEP_DAILY}"
 prune "${WEEKLY_DIR}" "${KEEP_WEEKLY}"
-
-# 8) 备份目录里不允许出现 env / cookie / 会话文件
-if find "${BACKUP_ROOT}" \( -name '.env*' -o -name '*.cookie' \) -print -quit | grep -q .; then
-  log "备份目录出现敏感文件，请立即清理"
-  exit 5
-fi
 
 log "备份成功：${TARGET}"

@@ -4,9 +4,9 @@ import { errors } from "../../http/errors.js";
 import type { Input } from "../../http/validation.js";
 import type { ContentRes } from "../../db/types.js";
 import { hmacSha256Hex } from "../../lib/crypto.js";
-import type { Actor } from "../../services/audit.js";
-import type { DraftFields } from "../../services/articles.js";
-import type { SessionContext } from "../../services/sessions.js";
+import type { Actor } from "../../modules/audit/write.js";
+import type { DraftFields } from "../../modules/content/articles.js";
+import type { SessionContext } from "../../modules/admin/sessions.js";
 
 export function requireSession(request: FastifyRequest): SessionContext {
   const session = request.session;

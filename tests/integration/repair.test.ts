@@ -131,12 +131,13 @@ before(async () => {
   process.env.LOG_LEVEL = "silent";
   process.env.PG_POOL_MAX = "1";
   process.env.MAX_FILE_BYTES = String(MAX_FILE);
+  process.env.MAX_CONCURRENT_UPLOADS = "1";
 
   const { loadConfig } = await import("../../src/config.js");
   const { createPool, installTypeParsers } = await import("../../src/db/index.js");
   const { runMigrations } = await import("../../src/db/migrator.js");
   const { buildApp } = await import("../../src/app.js");
-  const { createAdminUser } = await import("../../src/services/users.js");
+  const { createAdminUser } = await import("../../src/modules/admin/users.js");
 
   installTypeParsers();
   const loaded = loadConfig();
@@ -148,8 +149,7 @@ before(async () => {
   app = await buildApp({ config });
   await app.listen({ host: "127.0.0.1", port: HTTP_PORT });
 
-  const { getContext } = await import("../../src/context.js");
-  await createAdminUser(getContext().db, {
+  await createAdminUser(app.ctx.db, {
     username: "admin",
     password: PASSWORD,
     nickname: "站长",
@@ -172,6 +172,21 @@ after(async () => {
 });
 
 // ---------------------------------------------------------------- §2 上传顺序
+
+test("文件处理达到上限时拒绝新上传和导入，失败后释放名额", async () => {
+  const parts = [{ name: "file", file: { filename: "limit.txt", data: Buffer.from("test") } }];
+  const before = await listFilesTotal();
+  await assert.rejects(app.runFileTransfer(async () => {
+    for (const url of ["/api/admin/files", "/api/admin/imports/preview"]) {
+      const result = await upload(url, parts);
+      assert.equal(result.status, 429);
+      assert.equal(result.body.error.code, "RATE_LIMITED");
+    }
+    assert.equal(await listFilesTotal(), before);
+    throw new Error("transfer interrupted");
+  }), /transfer interrupted/);
+  assert.equal((await upload("/api/admin/files", parts)).status, 201);
+});
 
 test("§2 字段在前 + 300KB：public 上传保持 public 且公开地址可读", async () => {
   const result = await upload("/api/admin/files", [
@@ -424,11 +439,10 @@ test("§6 同一 Cookie 并发两个 refresh：恰好一个成功，另一个 IN
   const first = Array.isArray(raw) ? raw[0] : raw;
   const raceCookie = String(first).split(";")[0];
 
-  const { getContext } = await import("../../src/context.js");
   const { sql } = await import("kysely");
   const liveBefore = await sql<{ count: string }>`
     select count(*)::text as count from sessions where revoked_at is null and expires_at > now()
-  `.execute(getContext().db);
+  `.execute(app.ctx.db);
 
   const fire = () =>
     fetch(`http://127.0.0.1:${HTTP_PORT}/api/admin/refresh-token`, {
@@ -474,7 +488,7 @@ test("§6 同一 Cookie 并发两个 refresh：恰好一个成功，另一个 IN
   // 轮换是"旧的作废 + 新的生效"，有效会话总数不应增加（既没有泄漏，也没有重复下发）
   const live = await sql<{ count: string }>`
     select count(*)::text as count from sessions where revoked_at is null and expires_at > now()
-  `.execute(getContext().db);
+  `.execute(app.ctx.db);
   assert.equal(live.rows[0]!.count, liveBefore.rows[0]!.count, "并发 refresh 之后有效会话数不应增加");
 });
 
@@ -484,10 +498,9 @@ test("§6 过期会话 refresh 仍返回 INVALID_REFRESH_TOKEN", async () => {
   const first = Array.isArray(raw) ? raw[0] : raw;
   const expiredCookie = String(first).split(";")[0];
 
-  const { getContext } = await import("../../src/context.js");
   const { sql } = await import("kysely");
   await sql`update sessions set expires_at = now() - interval '1 hour' where revoked_at is null`.execute(
-    getContext().db
+    app.ctx.db
   );
 
   const response = await fetch(`http://127.0.0.1:${HTTP_PORT}/api/admin/refresh-token`, {

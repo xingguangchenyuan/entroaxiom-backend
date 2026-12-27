@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import { lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test, { after, before } from "node:test";
@@ -7,6 +8,10 @@ import { PGlite } from "@electric-sql/pglite";
 import { PGLiteSocketServer } from "@electric-sql/pglite-socket";
 import type { FastifyInstance } from "fastify";
 import { ZipFile } from "yazl";
+import { runWithContext } from "../../src/context.js";
+import { discardFailedPreview, recoverAbandonedStaging, stagingDir } from "../../src/modules/assets/staging.js";
+import { commitStagedFile, listStorageIntents, lockStoragePath, stageStoredFile, storedPath } from "../../src/modules/assets/storage.js";
+import { persistStorageCleanups, recoverStorageIntents, retryStorageCleanups } from "../../src/modules/assets/storage-cleanup.js";
 
 /**
  * 定向验收（对应修复文档 §6）：
@@ -102,15 +107,19 @@ async function makeZip(entries: Record<string, Buffer | string>): Promise<Buffer
   return Buffer.concat(chunks);
 }
 
-async function previewZip(zip: Buffer, res: "notes" | "essays") {
+async function uploadZip(zip: Buffer, res: "notes" | "essays") {
   const form = new FormData();
   form.append("type", res);
   form.append("file", new Blob([new Uint8Array(zip)], { type: "application/zip" }), "import.zip");
-  const response = await fetch(`http://127.0.0.1:${HTTP_PORT}/api/admin/imports/preview`, {
+  return fetch(`http://127.0.0.1:${HTTP_PORT}/api/admin/imports/preview`, {
     method: "POST",
     headers: { origin: ORIGIN, cookie },
     body: form
   });
+}
+
+async function previewZip(zip: Buffer, res: "notes" | "essays") {
+  const response = await uploadZip(zip, res);
   const body: any = await response.json();
   assert.equal(response.status, 201, JSON.stringify(body));
   return body.data;
@@ -137,7 +146,7 @@ before(async () => {
   const { createPool, installTypeParsers } = await import("../../src/db/index.js");
   const { runMigrations } = await import("../../src/db/migrator.js");
   const { buildApp } = await import("../../src/app.js");
-  const { createAdminUser } = await import("../../src/services/users.js");
+  const { createAdminUser } = await import("../../src/modules/admin/users.js");
 
   installTypeParsers();
   const config = loadConfig();
@@ -147,8 +156,7 @@ before(async () => {
   app = await buildApp({ config });
   await app.listen({ host: "127.0.0.1", port: HTTP_PORT });
 
-  const { getContext } = await import("../../src/context.js");
-  await createAdminUser(getContext().db, {
+  await createAdminUser(app.ctx.db, {
     username: "admin",
     password: PASSWORD,
     nickname: "站长",
@@ -193,9 +201,8 @@ async function createArticle(id: string, body: string, title = "一致性测试"
 // ---------------------------------------------------------------- §3.1 预检 error 不可发布
 
 test("§3.1 consumeCheck 拒绝任何带 error 的预检记录，只放行纯 warning", async () => {
-  const { getContext } = await import("../../src/context.js");
-  const { createCheck, consumeCheck } = await import("../../src/services/checks.js");
-  const db = getContext().db;
+  const { createCheck, consumeCheck } = await import("../../src/modules/publication/checks.js");
+  const db = app.ctx.db;
 
   const scope = {
     userId: (await db
@@ -377,6 +384,14 @@ test("§3.2 私密封面 copy-public 后公开接口返回公开副本，原件�
   // 公开副本可以匿名读取，原私密文件仍然不可通过公开地址访问。
   const publicCopy = await app.inject({ method: "GET", url: cover });
   assert.equal(publicCopy.statusCode, 200);
+  const copy = await call("GET", "/api/admin/files/" + file.id + "-pub");
+  assert.equal(copy.data.data.hasPublishedReferences, true);
+  const makePrivate = await call("PUT", "/api/admin/files/" + copy.data.data.id, {
+    payload: { baseRevision: copy.data.data.revision, visibility: "private" }
+  });
+  assert.equal(makePrivate.status, 409);
+  assert.equal(makePrivate.data.error.code, "FILE_IN_USE");
+  assert.deepEqual(makePrivate.data.error.details[0].loc, ["body", "visibility"]);
   const originalPublic = await app.inject({ method: "GET", url: `/uploads/public/${file.id}.png` });
   assert.equal(originalPublic.statusCode, 404);
   const originalAdmin = await app.inject({
@@ -488,7 +503,209 @@ test("§3.3 改可见性时审计写入失败：可见性不变且不留下新�
   assert.equal(still.data.data.visibility, "private");
 });
 
+test("§3.3 上传审计失败后回滚文件行，并释放暂存文件", async () => {
+  const before = await countFiles("public");
+  const form = new FormData();
+  form.append("file", new Blob([new Uint8Array(PNG)]), "audit-fails.png");
+  form.append("visibility", "public");
+  const response = await withFailingTable("audit_logs", () =>
+    fetch(`http://127.0.0.1:${HTTP_PORT}/api/admin/files`, {
+      method: "POST", headers: { origin: ORIGIN, cookie }, body: form
+    })
+  );
+  assert.equal(response.status, 500);
+  const rows = await app.ctx.db.selectFrom("files").select("id").where("name", "=", "audit-fails.png").execute();
+  assert.equal(rows.length, 0);
+  assert.equal(await countFiles("public"), before);
+  assert.equal(await countFiles(".staging"), 0);
+});
+
+test("§3.3 同名文件切换目录后清理旧路径，清理重试保护现存所有者", async () => {
+  const file = await upload("round-trip.png", "public");
+  const key = file.id + ".png";
+  const url = "/api/admin/files/" + file.id;
+  const moved = await call("PUT", url, { payload: { baseRevision: 1, visibility: "private" } });
+  assert.equal(moved.status, 200, JSON.stringify(moved.data));
+  assert.equal((await app.inject({ url: "/uploads/public/" + key })).statusCode, 404);
+  const blocker = path.join(workDir, "uploads", "public", key);
+  await mkdir(blocker);
+  const { db } = app.ctx;
+  await persistStorageCleanups(db, [
+    { visibility: "private", storage_key: key, operation: "test.reowned" },
+    { visibility: "public", storage_key: key, operation: "test.retry" }
+  ]);
+  const retry = () => runWithContext(app.ctx, () => retryStorageCleanups(db));
+  assert.equal(await retry(), 0);
+  const pending = await db.selectFrom("storage_cleanup").selectAll().where("storage_key", "=", key).execute();
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].visibility, "public");
+  assert.equal(pending[0].attempts, 1);
+  await rm(blocker, { recursive: true });
+  assert.equal(await retry(), 1);
+  const download = await app.inject({ url: url + "/content", headers: { cookie, origin: ORIGIN } });
+  assert.equal(download.statusCode, 200);
+  assert.match(String(download.headers["cache-control"]), /no-store/);
+  assert.equal(Number(download.headers["content-length"]), PNG.length + 512);
+  assert.deepEqual(download.rawPayload, Buffer.concat([PNG, Buffer.alloc(512, 0x33)]));
+  await rm(path.join(workDir, "uploads", "private", key));
+  const missing = await app.inject({ url: url + "/content", headers: { cookie, origin: ORIGIN } });
+  assert.equal(missing.statusCode, 404);
+});
+
+test("§3.3 进程退出遗留标记先持久化再清除，保留已提交文件和未标记文件", async () => {
+  const { db, config } = app.ctx;
+  const file = await upload("recovery-owner.png", "private");
+  const key = file.id + ".png";
+  const owner = storedPath(config, "private", key);
+  const orphan = storedPath(config, "public", key);
+  const untouched = storedPath(config, "public", "untracked.png");
+  const partial = path.join(config.uploadRoot, ".staging", ".intent-v1-incomplete");
+  const original = await readFile(owner);
+  assert.deepEqual(await listStorageIntents(config), []);
+  await writeFile(untouched, PNG);
+  await writeFile(partial, "");
+
+  // 直接在事务中改名，刻意省略常规收尾，模拟进程在提交前和提交后分别退出。
+  await assert.rejects(db.transaction().execute(async trx => {
+    await lockStoragePath(trx, "public", key);
+    await commitStagedFile(config, await stageStoredFile(config, PNG), "public", key);
+    throw new Error("interrupted before commit");
+  }), /interrupted before commit/);
+  await db.transaction().execute(async trx => {
+    await lockStoragePath(trx, "private", key);
+    await commitStagedFile(config, await stageStoredFile(config, original), "private", key);
+  });
+  const recover = () => runWithContext(app.ctx, () => recoverStorageIntents(db));
+  await assert.rejects(withFailingTable("storage_cleanup", recover), { code: "23514" });
+  assert.equal((await listStorageIntents(config)).length, 2);
+  const results = await Promise.all([recover(), recover()]);
+  assert.equal(results[0] + results[1], 2);
+  assert.equal(await recover(), 0);
+  assert.equal((await db.selectFrom("storage_cleanup").select("id").where("storage_key", "=", key).execute()).length, 2);
+  assert.deepEqual(await readFile(orphan), PNG);
+  assert.equal(await runWithContext(app.ctx, () => retryStorageCleanups(db)), 1);
+  await assert.rejects(readFile(orphan), { code: "ENOENT" });
+  assert.deepEqual(await readFile(owner), original);
+  assert.deepEqual(await readFile(untouched), PNG);
+  assert.equal(await readFile(partial, "utf8"), "");
+  await rm(untouched);
+  await rm(partial);
+});
+
+test("§3.3 暂存回收仅处理超过宽限期且进程已退出的上传和未登记预览", async () => {
+  const { config, db } = app.ctx;
+  const exit = spawnSync(process.execPath, ["--version"], { windowsHide: true });
+  assert.equal(exit.status, 0);
+  const old = new Date(Date.now() - 60 * 60_000);
+  const staged = (name: string) => path.join(stagingDir(config), name);
+  const orphan = staged(".upload-" + exit.pid + "-" + "a".repeat(24));
+  const live = await stageStoredFile(config, PNG);
+  const recent = staged(".upload-" + exit.pid + "-" + "b".repeat(24));
+  const malformed = staged(".upload-" + exit.pid + "-unrecognized");
+  const preview = (pid: number, id: string) => path.join(config.importRoot, ".preview-" + pid + "-" + id);
+  const interrupted = preview(exit.pid, "c".repeat(24));
+  const active = preview(process.pid, "d".repeat(24));
+  const link = preview(exit.pid, "e".repeat(24));
+  for (const file of [orphan, recent, malformed]) await writeFile(file, PNG);
+  for (const dir of [interrupted, active]) {
+    await mkdir(dir);
+    await writeFile(path.join(dir, "note.md"), "preview");
+  }
+  await symlink(active, link, process.platform === "win32" ? "junction" : "dir");
+  for (const target of [orphan, live, malformed, interrupted, active]) await utimes(target, old, old);
+  const recover = () => runWithContext(app.ctx, () => recoverAbandonedStaging(db));
+  assert.equal(await recover(), 2);
+  assert.equal(await recover(), 0);
+  for (const target of [orphan, interrupted]) await assert.rejects(lstat(target), { code: "ENOENT" });
+  assert.equal((await lstat(link)).isSymbolicLink(), true);
+  assert.equal(await readFile(path.join(active, "note.md"), "utf8"), "preview");
+  for (const file of [live, recent, malformed]) {
+    assert.deepEqual(await readFile(file), PNG);
+    await rm(file);
+  }
+  await rm(link, { recursive: true });
+  await rm(active, { recursive: true });
+});
+
+test("§3.3 已登记预览在原进程退出后可继续选稿，新旧目录布局均能清理", async () => {
+  const { db, config } = app.ctx;
+  const exit = spawnSync(process.execPath, ["--version"], { windowsHide: true });
+  assert.equal(exit.status, 0);
+  const zip = await makeZip({ "note.md": "# test" });
+  const before = await readdir(config.importRoot);
+  const rejected = await withFailingTable("audit_logs", () => uploadZip(zip, "notes"));
+  assert.equal(rejected.status, 500);
+  await rejected.json();
+  assert.deepEqual(await readdir(config.importRoot), before);
+  for (const legacy of [false, true]) {
+    const { importId } = await previewZip(zip, "notes");
+    // 即使入库成功后连接丢失，补偿路径也须保留已有预览。
+    await runWithContext(app.ctx, () => discardFailedPreview(db, importId));
+    const row = await db.selectFrom("imports").select("temp_dir").where("id", "=", importId).executeTakeFirstOrThrow();
+    const name = legacy ? importId : ".preview-" + exit.pid + "-" + importId;
+    const folder = path.join(config.importRoot, name);
+    await rename(path.dirname(row.temp_dir), folder);
+    await db.updateTable("imports").set({ temp_dir: path.join(folder, "content") }).where("id", "=", importId).execute();
+    const old = new Date(Date.now() - 60 * 60_000);
+    await utimes(folder, old, old);
+    assert.equal(await runWithContext(app.ctx, () => recoverAbandonedStaging(db)), 0);
+    const url = "/api/admin/imports/" + importId;
+    const result = await call("POST", url + "/select", { payload: { path: "note.md" } });
+    assert.equal(result.status, 200);
+    assert.equal((await call("DELETE", url)).status, 200);
+    await assert.rejects(lstat(folder), { code: "ENOENT" });
+  }
+});
+
+test("§3.3 并发发布共用一份公开副本，只有真实发布地址阻止改私密", async () => {
+  const file = await upload("shared.png", "private");
+  const ids = ["it-copy-a", "it-copy-b", "it-copy-hidden"];
+  const checks = [];
+  for (const id of ids) {
+    const revision = await createArticle(id, `![图](asset:${file.id})`);
+    const checked = await call("POST", `/api/admin/articles/notes/${id}/publication-check`, {
+      payload: { action: "publish", baseRevision: revision }
+    });
+    checks.push({ id, revision, checkId: checked.data.data.checkId });
+  }
+  const before = await countFiles("public");
+  const results = await Promise.all(checks.map(({ id, revision, checkId }) =>
+    call("POST", `/api/admin/articles/notes/${id}/publish`, {
+      payload: {
+        baseRevision: revision, checkId, confirmed: true,
+        assetDecisions: [{ fileId: file.id, decision: id === "it-copy-hidden" ? "keep-private" : "copy-public" }]
+      }
+    })
+  ));
+  for (const result of results) assert.equal(result.status, 200, JSON.stringify(result.data));
+  assert.equal(await countFiles("public"), before + 1);
+  const url = "/api/admin/files/" + file.id;
+  assert.equal((await call("GET", url + "-pub")).data.data.hasPublishedReferences, true);
+  assert.equal((await call("PUT", url + "-pub", { payload: { visibility: "private", baseRevision: 1 } })).status, 409);
+  // 旧版本会把 keep-private 的占位符一并写入 published 引用。
+  await app.ctx.db.insertInto("file_references").values({
+    owner: "notes", usage: "published", target_id: "it-copy-hidden", file_id: file.id, is_public: true
+  }).execute();
+  const opened = await call("PUT", url, { payload: { visibility: "public", baseRevision: 1 } });
+  assert.equal(opened.data.data.hasPublishedReferences, false);
+  const hidden = await call("PUT", url, { payload: { visibility: "private", baseRevision: 2 } });
+  assert.equal(hidden.status, 200, JSON.stringify(hidden.data));
+  assert.equal((await app.inject({ url: `/uploads/public/${file.id}-pub.png` })).statusCode, 200);
+});
+
 // ---------------------------------------------------------------- §3.4 ZIP 导入嵌套引用
+
+test("ZIP 子进程返回业务错误后仍可重试，清除失败的暂存目录", async () => {
+  const before = await readdir(app.ctx.config.importRoot);
+  const broken = await uploadZip(Buffer.from("invalid archive"), "notes");
+  assert.equal(broken.status, 422);
+  assert.equal((await broken.json()).error.code, "UNSUPPORTED_TYPE");
+  const noMarkdown = await uploadZip(await makeZip({ "image.png": PNG }), "notes");
+  assert.equal(noMarkdown.status, 422);
+  assert.equal((await noMarkdown.json()).error.code, "ENTRY_UNREADABLE");
+  assert.deepEqual(await readdir(app.ctx.config.importRoot), before);
+  assert.equal(await countFiles(".staging"), 0);
+});
 
 test("§3.4 根目录的 md 引用根目录资源会改写成 asset:<id>", async () => {
   const zip = await makeZip({
@@ -557,6 +774,52 @@ test("§3.4 缺失资源不会被编造出 asset:<id>", async () => {
   assert.equal(detail.status, 404);
 });
 
+test("§3.4 提交以修改后的正文为准，回滚可重试，唯一同名附件可导出再导入", async () => {
+  const zip = await makeZip({
+    "doc/other.md": "---\ntitle: 另一篇\n---\n另一篇正文",
+    "doc/index.md": "---\nid: it-edited-import\ntitle: 编辑后导入\n---\n![图](obsolete.png)",
+    "old/obsolete.png": PNG,
+    "images/new file.png": Buffer.concat([PNG, Buffer.alloc(128 * 1024, 0x44)])
+  });
+  const initial = await previewZip(zip, "notes");
+  assert.equal(initial.selectedPath, null);
+  assert.deepEqual(initial.candidates.map((item: { title: string }) => item.title), ["编辑后导入", "另一篇"]);
+  const selected = await call("POST", `/api/admin/imports/${initial.importId}/select`, { payload: { path: "doc/index.md" } });
+  assert.equal(selected.status, 200);
+  const preview = selected.data.data;
+  assert.deepEqual(preview.candidates, initial.candidates);
+  const url = `/api/admin/imports/${preview.importId}/commit`;
+  const invalid = await call("POST", url, { payload: { draft: { ...preview.draft, body: "![缺](missing.png)" } } });
+  assert.equal(invalid.status, 422, JSON.stringify(invalid.data));
+  const before = await countFiles("private");
+  const payload = { draft: { title: preview.draft.title, body: "![新图](new%20file.png)" } };
+  const failure = await withFailingTable("file_references", () => call("POST", url, { payload }));
+  assert.equal(failure.status, 500);
+  assert.equal(await countFiles("private"), before);
+  assert.equal(await countFiles(".staging"), 0);
+  const committed = await call("POST", url, { payload });
+  assert.equal(committed.status, 200, JSON.stringify(committed.data));
+  assert.equal(committed.data.data.createdAssets, 1);
+  assert.equal(committed.data.data.linkedAssets, 1);
+  const detail = await call("GET", "/api/admin/articles/notes/it-edited-import");
+  assert.match(detail.data.data.body, /asset:[A-Za-z0-9_-]+/);
+  const importRow = await app.ctx.db.selectFrom("imports").selectAll().where("id", "=", preview.importId).executeTakeFirstOrThrow();
+  assert.equal(importRow.status, "committed");
+  assert.ok(importRow.cleaned_at);
+  assert.equal((await call("POST", url, { payload })).status, 410);
+  const exported = await app.inject({
+    url: "/api/admin/articles/notes/it-edited-import/export?source=working&format=zip",
+    headers: { cookie, origin: ORIGIN }
+  });
+  assert.equal(exported.statusCode, 200);
+  assert.equal(exported.headers["content-type"], "application/zip");
+  const roundTrip = await previewZip(exported.rawPayload, "notes");
+  assert.equal(roundTrip.missingCount, 0);
+  assert.ok(roundTrip.assets.some((asset: { path: string; referenced: boolean }) =>
+    asset.path === "assets/new file.png" && asset.referenced
+  ));
+});
+
 // ---------------------------------------------------------------- §4.1 刷新只认 sid
 
 test("§4.1 refresh 只认 sid cookie，请求体里的 refreshToken 不起作用", async () => {
@@ -597,8 +860,7 @@ test("§4.2 公开文件响应头是 5 分钟缓存且没有 immutable", async (
 });
 
 test("§4.3 TRUST_PROXY 默认关闭，伪造 X-Forwarded-For 不改变客户端地址", async () => {
-  const { getContext } = await import("../../src/context.js");
-  assert.equal(getContext().config.trustProxy, false);
+  assert.equal(app.ctx.config.trustProxy, false);
 
   const spoofed = await app.inject({
     method: "POST",

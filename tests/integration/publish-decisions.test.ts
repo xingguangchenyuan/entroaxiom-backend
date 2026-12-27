@@ -11,16 +11,19 @@ import type { FastifyInstance } from "fastify";
  * §5 / §6 回归：
  *   - 只有 publish 才返回资源决策，visibility 返回空数组；
  *   - visibility 不复制、不改变文件可见性；
+ *   - 文章发布后核对访客正文、文件路由、原件可见性和磁盘文件；
  *   - 书架 sharedWithPrivate 反映"是否还被其它未公开内容引用"（自身 cover 不算）；
  *   - 书架发布对决策做严格校验：未知决策 / 非封面文件 / 重复 fileId 都 4xx，
  *     且失败后文件可见性、磁盘文件、审计都不变。
  */
 const PG_PORT = 5593;
 const HTTP_PORT = 5592;
+const BASE_URL = `http://127.0.0.1:${HTTP_PORT}`;
 const ORIGIN = "http://127.0.0.1:8000";
 const PASSWORD = "admin-password-1234";
 
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const IMAGE = Buffer.concat([PNG, Buffer.alloc(1024, 0x22)]);
 
 let pglite: PGlite;
 let socketServer: PGLiteSocketServer;
@@ -32,19 +35,18 @@ async function call(
   method: string,
   url: string,
   opts: { payload?: unknown; cookie?: string } = {}
-): Promise<{ status: number; data: any }> {
+): Promise<{ status: number; data: any; headers: Headers }> {
   const headers: Record<string, string> = {
     origin: ORIGIN,
     cookie: opts.cookie ?? cookie
   };
   if (opts.payload !== undefined) headers["content-type"] = "application/json";
-  const response = await app.inject({
-    method: method as any,
-    url,
+  const response = await fetch(BASE_URL + url, {
+    method,
     headers,
-    payload: opts.payload === undefined ? undefined : JSON.stringify(opts.payload)
+    body: JSON.stringify(opts.payload)
   });
-  return { status: response.statusCode, data: JSON.parse(response.body) };
+  return { status: response.status, data: await response.json(), headers: response.headers };
 }
 
 async function uploadPrivate(name: string): Promise<{ id: string; revision: number }> {
@@ -52,10 +54,10 @@ async function uploadPrivate(name: string): Promise<{ id: string; revision: numb
   form.append("visibility", "private");
   form.append(
     "file",
-    new Blob([new Uint8Array(Buffer.concat([PNG, Buffer.alloc(1024, 0x22)]))], { type: "image/png" }),
+    new Blob([new Uint8Array(IMAGE)], { type: "image/png" }),
     name
   );
-  const response = await fetch(`http://127.0.0.1:${HTTP_PORT}/api/admin/files`, {
+  const response = await fetch(BASE_URL + "/api/admin/files", {
     method: "POST",
     headers: { origin: ORIGIN, cookie },
     body: form
@@ -66,16 +68,13 @@ async function uploadPrivate(name: string): Promise<{ id: string; revision: numb
   return { id: body.data.id, revision: body.data.revision };
 }
 
-async function storedFileCount(): Promise<number> {
-  let total = 0;
-  for (const dir of ["public", "private"]) {
-    try {
-      total += (await readdir(path.join(workDir, "uploads", dir))).length;
-    } catch {
-      // 目录不存在按 0 计
-    }
-  }
-  return total;
+async function storedFiles() {
+  const root = path.join(workDir, "uploads");
+  const [published, original] = await Promise.all([
+    readdir(path.join(root, "public")),
+    readdir(path.join(root, "private"))
+  ]);
+  return { public: published.sort(), private: original.sort() };
 }
 
 before(async () => {
@@ -99,7 +98,7 @@ before(async () => {
   const { createPool, installTypeParsers } = await import("../../src/db/index.js");
   const { runMigrations } = await import("../../src/db/migrator.js");
   const { buildApp } = await import("../../src/app.js");
-  const { createAdminUser } = await import("../../src/services/users.js");
+  const { createAdminUser } = await import("../../src/modules/admin/users.js");
 
   installTypeParsers();
   const config = loadConfig();
@@ -109,8 +108,7 @@ before(async () => {
   app = await buildApp({ config });
   await app.listen({ host: "127.0.0.1", port: HTTP_PORT });
 
-  const { getContext } = await import("../../src/context.js");
-  await createAdminUser(getContext().db, {
+  await createAdminUser(app.ctx.db, {
     username: "admin",
     password: PASSWORD,
     nickname: "站长",
@@ -123,15 +121,7 @@ before(async () => {
   assert.equal(login.status, 200, JSON.stringify(login.data));
   const raw = login.data.data;
   assert.ok(raw.accessToken);
-  // 真凭证只走 HttpOnly cookie，这里用注入的方式拿不到 set-cookie，改为再发一次拿头
-  const response = await app.inject({
-    method: "POST",
-    url: "/api/admin/login",
-    headers: { origin: ORIGIN, "content-type": "application/json" },
-    payload: JSON.stringify({ username: "admin", password: PASSWORD })
-  });
-  const setCookie = response.headers["set-cookie"];
-  cookie = String(Array.isArray(setCookie) ? setCookie[0] : setCookie).split(";")[0];
+  cookie = login.headers.get("set-cookie")?.split(";")[0] ?? "";
   assert.ok(cookie.startsWith("sid="));
 });
 
@@ -185,7 +175,7 @@ test("§5 文章：publish 预检返回资源决策，visibility 预检返回空
 test("§5 文章：切到 public 后文件仍是 private，公开地址 404（不复制、不公开）", async () => {
   const detail = await call("GET", "/api/admin/articles/notes/it-decisions");
   const revision = detail.data.data.revision;
-  const before = await storedFileCount();
+  const before = await storedFiles();
 
   const check = await call("POST", "/api/admin/articles/notes/it-decisions/publication-check", {
     payload: { action: "visibility", baseRevision: revision, targetVisibility: "public" }
@@ -206,13 +196,74 @@ test("§5 文章：切到 public 后文件仍是 private，公开地址 404（�
   assert.equal(assets.length, 1);
   assert.equal(assets[0].visibility, "private", "改可见范围不能顺手把文件转公开");
   assert.equal(assets[0].publicSrc, null);
-  assert.equal(assets[0].fileId, assets[0].fileId);
+  assert.equal(assets[0].fileId, detail.data.data.assets[0].fileId);
 
   const fileDetail = await call("GET", `/api/admin/files/${assets[0].fileId}`);
   assert.equal(fileDetail.data.data.visibility, "private");
   assert.equal(fileDetail.data.data.publicSrc, null);
-  assert.equal(await storedFileCount(), before, "改可见范围不应产生任何文件副本");
+  assert.equal((await fetch(`${BASE_URL}/uploads/public/${assets[0].fileId}.png`)).status, 404);
+  assert.deepEqual(await storedFiles(), before, "改可见范围不应产生任何文件副本");
 });
+
+for (const decision of ["copy-public", "make-public"] as const) {
+  test(`§5 文章：${decision} 公开正文引用正确，文件路径和原件可见性符合决策`, async () => {
+    const before = await storedFiles();
+    const file = await uploadPrivate(`${decision}.png`);
+    const originalName = `${file.id}.png`;
+    const copy = decision === "copy-public";
+    const publicName = copy ? `${file.id}-pub.png` : originalName;
+    const publicUrl = `/uploads/public/${publicName}`;
+    const id = `it-${decision}`;
+    const article = `/api/admin/articles/notes/${id}`;
+    const body = `![配图](asset:${file.id})\n\n[查看原图](asset:${file.id})`;
+    const created = await call("POST", "/api/admin/articles/notes", {
+      payload: { id, title: "公开图片测试", body }
+    });
+    assert.equal(created.status, 201, JSON.stringify(created.data));
+    const scope = { baseRevision: created.data.data.revision, targetVisibility: "public" };
+    const check = await call("POST", `${article}/publication-check`, {
+      payload: { ...scope, action: "publish" }
+    });
+    assert.equal(check.status, 200, JSON.stringify(check.data));
+    assert.equal(check.data.data.canProceed, true);
+    assert.equal(check.data.data.assetDecisions.length, 1, "同一张图片只需要一次决策");
+    assert.equal(check.data.data.assetDecisions[0].fileId, file.id);
+    const publish = await call("POST", `${article}/publish`, {
+      payload: {
+        ...scope,
+        checkId: check.data.data.checkId,
+        confirmed: true,
+        assetDecisions: [{ fileId: file.id, decision }]
+      }
+    });
+    assert.equal(publish.status, 200, JSON.stringify(publish.data));
+    assert.equal(publish.data.data.body, body, "编辑稿仍使用原始资源 ID");
+    const visitor = await call("GET", `/api/public/notes/${id}`, { cookie: "" });
+    assert.equal(visitor.status, 200, JSON.stringify(visitor.data));
+    assert.equal(visitor.data.data.body, `![配图](${publicUrl})\n\n[查看原图](${publicUrl})`);
+    assert.deepEqual(await storedFiles(), {
+      public: [...before.public, publicName].sort(),
+      private: copy ? [...before.private, originalName].sort() : before.private
+    });
+
+    const visible = await fetch(BASE_URL + publicUrl);
+    assert.equal(visible.status, 200);
+    assert.deepEqual(Buffer.from(await visible.arrayBuffer()), IMAGE);
+    const original = await call("GET", `/api/admin/files/${file.id}`);
+    assert.equal(original.status, 200);
+    assert.equal(original.data.data.visibility, copy ? "private" : "public");
+    assert.equal(original.data.data.publicSrc, copy ? null : publicUrl);
+    const content = await fetch(`${BASE_URL}/api/admin/files/${file.id}/content`, {
+      headers: { origin: ORIGIN, cookie }
+    });
+    assert.equal(content.status, 200);
+    assert.deepEqual(Buffer.from(await content.arrayBuffer()), IMAGE);
+    assert.equal((await fetch(`${BASE_URL}/uploads/private/${originalName}`)).status, 404);
+    if (copy) {
+      assert.equal((await fetch(`${BASE_URL}/uploads/public/${originalName}`)).status, 404);
+    }
+  });
+}
 
 // ------------------------------------------------------------ §6 书架 sharedWithPrivate
 
@@ -292,7 +343,7 @@ test("§6 书架发布：未知决策 4xx，且文件可见性与磁盘文件都
   const cover = await uploadPrivate("shelf-bad-decision.png");
   const id = await createShelfWithCover(cover.id);
   const detail = await call("GET", `/api/admin/shelf/${id}`);
-  const filesBefore = await storedFileCount();
+  const filesBefore = await storedFiles();
 
   const check = await call("POST", `/api/admin/shelf/${id}/publication-check`, {
     payload: { action: "publish", baseRevision: detail.data.data.revision }
@@ -311,7 +362,7 @@ test("§6 书架发布：未知决策 4xx，且文件可见性与磁盘文件都
 
   const fileDetail = await call("GET", `/api/admin/files/${cover.id}`);
   assert.equal(fileDetail.data.data.visibility, "private", "失败后不能悄悄改文件可见性");
-  assert.equal(await storedFileCount(), filesBefore, "失败后不能留下孤儿副本");
+  assert.deepEqual(await storedFiles(), filesBefore, "失败后不能留下孤儿副本");
 
   const shelfDetail = await call("GET", `/api/admin/shelf/${id}`);
   assert.equal(shelfDetail.data.data.publicationStatus, "draft", "失败后不能部分提交");

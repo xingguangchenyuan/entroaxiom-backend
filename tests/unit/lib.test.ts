@@ -57,6 +57,8 @@ test("frontmatter 往返一致", () => {
   assert.equal(parsed.data.title, "带: 冒号的标题");
   assert.deepEqual(parsed.data.tags, ["a", "b"]);
   assert.equal(parsed.body.trim(), "正文");
+  const numericText = { id: "00123", title: "3.14", tags: ["0", "2026", "3.140"] };
+  assert.deepEqual(parseFrontmatter(buildFrontmatter(numericText)).data, numericText);
 });
 
 test("sanitizeEntryPath 拒绝目录穿越与绝对路径", () => {

@@ -3,7 +3,7 @@ import { getContext } from "../../context.js";
 import { errors } from "../../http/errors.js";
 import { ok } from "../../http/reply.js";
 import { Input, parseIfMatch, parsePaging, pathId, queryBool, queryString } from "../../http/validation.js";
-import { fieldValue, readMultipart, visibilityField } from "../../http/multipart.js";
+import { fieldValue, withMultipart, visibilityField } from "../../http/multipart.js";
 import { contentDispositionAttachment, contentDispositionInline } from "../../lib/mime.js";
 import {
   createFileRecord,
@@ -12,9 +12,9 @@ import {
   getFileView,
   listFiles,
   updateFileRecord
-} from "../../services/files.js";
-import { listReferencesForFile } from "../../services/references.js";
-import { readStoredFile } from "../../services/storage.js";
+} from "../../modules/assets/files.js";
+import { listReferencesForFile } from "../../modules/assets/references.js";
+import { streamStoredFile } from "../../modules/assets/storage.js";
 import { actorOf } from "./shared.js";
 
 /**
@@ -45,29 +45,30 @@ export async function registerAdminFileRoutes(app: FastifyInstance): Promise<voi
   });
 
   app.post("/api/admin/files", async (request, reply) => {
-    const payload = await readMultipart(request);
-    const file = payload.file;
-    if (!file) {
-      throw errors.validation([{ loc: ["body", "file"], msg: "请选择要上传的文件" }]);
-    }
+    const created = await withMultipart(request, "file", async payload => {
+      const file = payload.file;
+      if (!file) {
+        throw errors.validation([{ loc: ["body", "file"], msg: "请选择要上传的文件" }]);
+      }
 
-    const name = fieldValue(payload, "name");
-    if (name && name.length > 200) {
-      throw errors.validation([{ loc: ["body", "name"], msg: "文件名不能超过 200 个字符" }]);
-    }
-    const description = fieldValue(payload, "description");
-    if (description && description.length > 500) {
-      throw errors.validation([{ loc: ["body", "description"], msg: "说明不能超过 500 个字符" }]);
-    }
-    // 非法 visibility 直接报错，绝不静默降级。
-    const visibility = visibilityField(payload);
+      const name = fieldValue(payload, "name");
+      if (name && name.length > 200) {
+        throw errors.validation([{ loc: ["body", "name"], msg: "文件名不能超过 200 个字符" }]);
+      }
+      const description = fieldValue(payload, "description");
+      if (description && description.length > 500) {
+        throw errors.validation([{ loc: ["body", "description"], msg: "说明不能超过 500 个字符" }]);
+      }
+      // 非法 visibility 直接报错，绝不静默降级。
+      const visibility = visibilityField(payload);
 
-    const created = await createFileRecord(db(), actorOf(request), {
-      originalName: file.filename,
-      displayName: name,
-      description,
-      visibility,
-      data: file.data
+      return createFileRecord(db(), actorOf(request), {
+        originalName: file.filename,
+        displayName: name,
+        description,
+        visibility,
+        data: file.data
+      });
     });
     return ok(reply, created, 201);
   });
@@ -108,19 +109,15 @@ export async function registerAdminFileRoutes(app: FastifyInstance): Promise<voi
     const id = pathId(request.params.id, "文件 ID");
     const row = await getFileRow(db(), id);
 
-    let data: Buffer;
-    try {
-      data = await readStoredFile(config, row.visibility, row.storage_key);
-    } catch {
+    const { stream, size } = await streamStoredFile(config, row.visibility, row.storage_key).catch(() => {
       throw errors.notFound("文件实体已丢失");
-    }
+    });
 
     const disposition = row.kind === "image" ? contentDispositionInline(row.name) : contentDispositionAttachment(row.name);
     reply.header("Content-Type", row.mime);
     reply.header("Content-Disposition", disposition);
-    reply.header("Content-Length", String(data.length));
+    reply.header("Content-Length", String(size));
     reply.header("Cache-Control", "private, no-store");
-    return reply.send(data);
+    return reply.send(stream);
   });
 }
-

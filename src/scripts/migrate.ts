@@ -3,7 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadConfig } from "../config.js";
 import { createPool, installTypeParsers } from "../db/index.js";
-import { runMigrations } from "../db/migrator.js";
+import { hasRequiredSchemaVersion, runMigrations } from "../db/migrator.js";
 
 /** 支持三种运行形态：tsx 直跑源码、tsc 后的 dist、以及从仓库根目录执行。 */
 function resolveMigrationsDir(): string {
@@ -22,8 +22,10 @@ async function main(): Promise<void> {
   installTypeParsers();
   const pool = createPool(config);
   try {
-    const directory = resolveMigrationsDir();
+    const configuredDirectory = process.env.MIGRATIONS_DIR?.trim();
+    const directory = configuredDirectory ? path.resolve(configuredDirectory) : resolveMigrationsDir();
     const result = await runMigrations(pool, directory);
+    if (!(await hasRequiredSchemaVersion(pool))) throw new Error("数据库缺少必要的迁移或业务表");
     for (const version of result.applied) process.stdout.write(`已应用 ${version}\n`);
     for (const version of result.skipped) process.stdout.write(`已存在 ${version}（跳过）\n`);
     process.stdout.write(

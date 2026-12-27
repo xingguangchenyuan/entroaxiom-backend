@@ -1,64 +1,67 @@
+import { createWriteStream } from "node:fs";
+import { rm } from "node:fs/promises";
+import { pipeline } from "node:stream/promises";
 import type { FastifyRequest } from "fastify";
-import { errors } from "./errors.js";
-
-/** 一次 multipart 请求解析后的结果：普通字段按名收集，文件单独放。 */
-export interface MultipartFile {
-  fieldName: string;
-  filename: string;
-  mimeType: string;
-  data: Buffer;
-}
+import { newStagingPath } from "../modules/assets/storage.js";
+import { errors, type AppError } from "./errors.js";
 
 export interface MultipartPayload {
   fields: Map<string, string>;
-  file: MultipartFile | null;
+  file: { filename: string; data: string } | null;
 }
 
 /**
- * 顺序无关地解析 multipart。
- *
- * 为什么必须这样写：`request.file()` 只保证"把文件流交给调用方"，busboy 在收到文件
- * 之后才会继续解析后续字段；如果先读 `part.fields.visibility` 再 `toBuffer()`，
- * 字段是否已经到齐完全取决于客户端 append 顺序和单块缓冲大小（实测约 64KB 分界），
- * 大文件必然读不到后置字段——于是上传被静默降级成 private、导入因 type 丢失被拒。
- * 这里改成把整条流走完：字段收集到 Map，文件当即读入内存，最后由调用方统一校验。
+ * 文件流直接写入暂存区，等整个表单读完再校验 type 和 visibility 等后置字段。
+ * 暂存文件只在回调期间有效，解析、业务校验和事务失败都由同一个 finally 收尾。
  */
-export async function readMultipart(
+export function withMultipart<T>(
   request: FastifyRequest,
-  options: { fileLabel?: string } = {}
-): Promise<MultipartPayload> {
-  const fileLabel = options.fileLabel ?? "file";
+  kind: "file" | "import",
+  handle: (payload: MultipartPayload) => Promise<T>
+): Promise<T> {
+  return request.server.runFileTransfer(() => readMultipart(request, kind, handle));
+}
+
+async function readMultipart<T>(
+  request: FastifyRequest,
+  kind: "file" | "import",
+  handle: (payload: MultipartPayload) => Promise<T>
+): Promise<T> {
+  const { config } = request.server.ctx;
+  const maxBytes = kind === "import" ? config.maxArchiveBytes : config.maxFileBytes;
   const fields = new Map<string, string>();
-  let file: MultipartFile | null = null;
-
-  for await (const part of request.parts()) {
-    if (part.type === "file") {
-      if (file) {
-        // 多传的文件也要读完，否则连接会悬挂在 busboy 上。
-        await part.toBuffer();
-        throw errors.validation([
-          { loc: ["body", fileLabel], msg: `一次只能上传一个文件（收到了 ${part.fieldname}）` }
-        ]);
+  let file: MultipartPayload["file"] = null;
+  let invalid: AppError | undefined;
+  try {
+    for await (const part of request.parts({ limits: { fileSize: maxBytes + 1 } })) {
+      if (part.type === "field") {
+        if (part.value != null) fields.set(part.fieldname, String(part.value));
+        continue;
       }
-      if (part.fieldname !== fileLabel) {
-        await part.toBuffer();
-        throw errors.validation([{ loc: ["body", fileLabel], msg: `文件字段名必须是 ${fileLabel}` }]);
+      if (file || part.fieldname !== "file" || invalid) {
+        part.file.resume();
+        const msg = file ? "一次只能上传一个文件" : "文件字段名必须是 file";
+        invalid ??= errors.validation([{ loc: ["body", "file"], msg }]);
+        continue;
       }
-      file = {
-        fieldName: part.fieldname,
-        filename: part.filename ?? "",
-        mimeType: part.mimetype ?? "application/octet-stream",
-        data: await part.toBuffer()
-      };
-      continue;
+      file = { filename: part.filename ?? "", data: newStagingPath(config) };
+      const target = createWriteStream(file.data, { flags: "wx", mode: 0o600 });
+      await pipeline(part.file, target);
+      if (part.file.truncated || target.bytesWritten > maxBytes) {
+        throw kind === "import"
+          ? errors.archiveTooLarge(`压缩包不能超过 ${Math.floor(maxBytes / 1024 / 1024)} MB`)
+          : errors.fileTooLarge(maxBytes);
+      }
     }
-
-    const value = (part as { value?: unknown }).value;
-    if (typeof value === "string") fields.set(part.fieldname, value);
-    else if (value !== undefined && value !== null) fields.set(part.fieldname, String(value));
+    if (invalid) throw invalid;
+    return await handle({ fields, file });
+  } finally {
+    if (file) {
+      await rm(file.data, { force: true }).catch(error => {
+        request.log.error({ err: error, path: file?.data }, "清理上传暂存文件失败");
+      });
+    }
   }
-
-  return { fields, file };
 }
 
 /** 取一个已 trim 的普通字段；空串按"没传"处理，避免前端把空输入框发上来。 */

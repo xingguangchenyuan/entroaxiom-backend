@@ -1,7 +1,6 @@
 import type { FastifyInstance, FastifyRequest } from "fastify";
-import { getContext } from "../context.js";
 import { errors } from "../http/errors.js";
-import { resolveSession } from "../services/sessions.js";
+import { resolveSession } from "../modules/admin/sessions.js";
 
 /** 允许在未登录状态下访问的后台接口。 */
 const OPEN_PATHS = new Set([
@@ -31,7 +30,7 @@ function originOf(value: string | string[] | undefined): string | null {
  * 两者都没有直接拒绝 —— 这是对 CSRF 的兜底，不是可选优化。
  */
 export function assertSameOrigin(request: FastifyRequest): void {
-  const config = getContext().config;
+  const { config } = request.server.ctx;
   const actual = originOf(request.headers.origin) ?? originOf(request.headers.referer);
   if (!actual) throw errors.forbidden("缺少来源信息，跨站请求已被拒绝");
   if (!config.allowedOrigins.includes(actual)) {
@@ -49,10 +48,10 @@ export function registerAuth(app: FastifyInstance): void {
     const normalized = path.length > 1 ? path.replace(/\/+$/, "") : path;
     if (OPEN_PATHS.has(normalized)) return;
 
-    const config = getContext().config;
+    const { config, db } = request.server.ctx;
     const token = request.cookies[config.sessionCookieName];
     if (!token) throw errors.unauthorized();
-    const session = await resolveSession(getContext().db, config, token);
+    const session = await resolveSession(db, config, token);
     if (!session) throw errors.sessionExpired();
     request.session = session;
   });

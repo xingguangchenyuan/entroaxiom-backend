@@ -1,4 +1,5 @@
-import type { ColumnType, Generated } from "kysely";
+import type { ColumnType, Generated, GeneratedAlways } from "kysely";
+import type { ArchiveJobStatus } from "../contracts/public.generated.js";
 
 /**
  * 数据库行类型（snake_case，与迁移脚本一一对应）。
@@ -65,6 +66,8 @@ export interface ArticlesTable {
   visibility: Generated<"public" | "private">;
   status: Generated<"draft" | "published">;
   revision: Generated<number>;
+  content_revision: Generated<number>;
+  published_content_revision: number | null;
   created_at: Timestamp;
   updated_at: Timestamp;
   published_at: Timestamp | null;
@@ -150,11 +153,20 @@ export interface ShelfItemsTable {
   cover_visibility: "public" | "private" | null;
   published_cover: string | null;
   revision: Generated<number>;
+  content_revision: Generated<number>;
+  published_content_revision: number | null;
   created_at: Timestamp;
   updated_at: Timestamp;
   published_at: Timestamp | null;
   published_revision: number | null;
   created_by: string | null;
+}
+
+export interface PublishedShelfSnapshotsTable extends Pick<ShelfItemsTable,
+  "id" | "kind" | "title" | "creator" | "year" | "rating" | "status" | "date" | "tags" | "quote" | "review" | "cover" | "link"
+> {
+  published_at: Timestamp;
+  published_revision: number;
 }
 
 export interface GuestbookTable {
@@ -211,6 +223,7 @@ export interface ImportsTable {
   temp_dir: string;
   selected_path: string | null;
   status: Generated<"open" | "committed" | "deleted">;
+  cleaned_at: Timestamp | null;
   expires_at: Timestamp;
   created_at: Timestamp;
   updated_at: Timestamp;
@@ -244,6 +257,16 @@ export interface PublicationChecksTable {
   created_at: Timestamp;
 }
 
+export interface StorageCleanupTable {
+  id: Generated<number>;
+  visibility: "public" | "private";
+  storage_key: string;
+  operation: string;
+  attempts: Generated<number>;
+  created_at: Timestamp;
+  updated_at: Timestamp;
+}
+
 /** 前台访客会员：邮箱按小写唯一，口令是 Argon2id 哈希，绝不返回给接口。 */
 export interface MembersTable {
   id: Generated<string>;
@@ -275,6 +298,9 @@ export interface MemberFavoritesTable {
   member_id: string;
   resource_type: "essay" | "note" | "shelf" | "file";
   resource_id: string;
+  article_id: GeneratedAlways<string | null>;
+  shelf_id: GeneratedAlways<string | null>;
+  file_id: GeneratedAlways<string | null>;
   created_at: Timestamp;
 }
 
@@ -284,7 +310,29 @@ export interface SchemaMigrationsTable {
   applied_at: Timestamp;
 }
 
+export interface PublicContentVersionTable {
+  singleton: GeneratedAlways<boolean>;
+  version: string;
+  updated_at: Timestamp;
+}
+
+export interface ArchiveJobsTable {
+  id: string;
+  user_id: string;
+  ip_hash: string | null;
+  kind: ArchiveJobStatus["kind"];
+  status: Generated<ArchiveJobStatus["status"]>;
+  payload: JsonText;
+  result: JsonText | null;
+  error: JsonText | null;
+  attempts: Generated<number>;
+  lease_until: Timestamp | null;
+  created_at: Timestamp;
+  expires_at: Timestamp;
+}
+
 export interface Database {
+  archive_jobs: ArchiveJobsTable;
   users: UsersTable;
   sessions: SessionsTable;
   audit_logs: AuditLogsTable;
@@ -294,6 +342,7 @@ export interface Database {
   files: FilesTable;
   file_references: FileReferencesTable;
   shelf_items: ShelfItemsTable;
+  published_shelf_snapshots: PublishedShelfSnapshotsTable;
   guestbook: GuestbookTable;
   guestbook_replies: GuestbookRepliesTable;
   moderation_evidence: ModerationEvidenceTable;
@@ -301,10 +350,12 @@ export interface Database {
   imports: ImportsTable;
   import_assets: ImportAssetsTable;
   publication_checks: PublicationChecksTable;
+  storage_cleanup: StorageCleanupTable;
   members: MembersTable;
   member_sessions: MemberSessionsTable;
   member_favorites: MemberFavoritesTable;
   schema_migrations: SchemaMigrationsTable;
+  public_content_version: PublicContentVersionTable;
 }
 
 export type ContentRes = "notes" | "essays";

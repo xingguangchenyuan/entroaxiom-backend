@@ -2,18 +2,21 @@ import type { FastifyInstance } from "fastify";
 import { getContext } from "../../context.js";
 import { errors } from "../../http/errors.js";
 import { ok } from "../../http/reply.js";
-import { fieldValue, readMultipart } from "../../http/multipart.js";
+import { fieldValue, withMultipart } from "../../http/multipart.js";
 import { Input, pathId } from "../../http/validation.js";
 import type { ContentRes } from "../../db/types.js";
+import { archiveTarget, enqueueArchive } from "../../modules/imports/queue.js";
 import {
   cleanupExpiredImports,
   commitImport,
   createPreview,
   discardImport,
+  importUpdateTarget,
+  loadOwnedImport,
   selectCandidate,
   type CommitInput
-} from "../../services/imports.js";
-import { actorOf, contentRes } from "./shared.js";
+} from "../../modules/imports/import.js";
+import { actorOf } from "./shared.js";
 
 function importType(value: string | null): ContentRes {
   if (value === "notes" || value === "essays") return value;
@@ -24,19 +27,27 @@ export async function registerAdminImportRoutes(app: FastifyInstance): Promise<v
   const db = () => getContext().db;
 
   app.post("/api/admin/imports/preview", async (request, reply) => {
-    const payload = await readMultipart(request);
-    const file = payload.file;
-    if (!file) {
-      throw errors.validation([{ loc: ["body", "file"], msg: "请选择要导入的 .md 或 .zip 文件" }]);
-    }
-    // type 在这里严格校验：缺失或非法都报验证错误，绝不猜默认值。
-    const res = importType(fieldValue(payload, "type"));
+    const preview = await withMultipart(request, "import", async payload => {
+      const file = payload.file;
+      if (!file) {
+        throw errors.validation([{ loc: ["body", "file"], msg: "请选择要导入的 .md 或 .zip 文件" }]);
+      }
+      // type 在这里严格校验：缺失或非法都报验证错误，绝不猜默认值。
+      const res = importType(fieldValue(payload, "type"));
+      if (request.headers.prefer === "respond-async") {
+        return enqueueArchive(db(), actorOf(request), { kind: "preview", filename: file.filename, res }, file.data);
+      }
 
-    const preview = await createPreview(db(), actorOf(request), {
-      data: file.data,
-      filename: file.filename,
-      res
+      return createPreview(db(), actorOf(request), {
+        data: file.data,
+        filename: file.filename,
+        res
+      });
     });
+    if ("jobId" in preview) {
+      app.wakeArchiveQueue();
+      return ok(reply.header("Preference-Applied", "respond-async"), preview, 202);
+    }
     return ok(reply, preview, 201);
   });
 
@@ -72,7 +83,8 @@ export async function registerAdminImportRoutes(app: FastifyInstance): Promise<v
       draftInput.finish();
       input.child(draftInput);
       draft = {
-        id: id ?? undefined,
+        // 省略时沿用包内 ID，显式清空时才按新标题生成。
+        id: id ?? (typeof draftInput.raw("id") === "string" ? "" : undefined),
         title: title ?? "",
         body: body ?? "",
         summary,
@@ -94,13 +106,30 @@ export async function registerAdminImportRoutes(app: FastifyInstance): Promise<v
 
     if (!draft) throw errors.validation([{ loc: ["body", "draft"], msg: "缺少草稿内容" }]);
 
-    const result = await commitImport(db(), actorOf(request), importId, {
+    const payload: CommitInput = {
       mode: mode === "update" ? "update" : "create",
       targetId: targetId ?? undefined,
       baseRevision: baseRevision ?? undefined,
       draft,
       includeUnreferencedPaths: includeUnreferencedPaths ?? []
-    });
+    };
+    const actor = actorOf(request);
+    if (request.headers.prefer === "respond-async") {
+      const preview = await loadOwnedImport(db(), importId, actor);
+      let targetCreatedAt: string | null = null;
+      if (payload.mode === "update") {
+        const update = importUpdateTarget(payload);
+        const target = await archiveTarget(db(), preview.resource_type, update.targetId);
+        if (target.revision !== update.baseRevision) throw errors.revisionConflict(target.revision);
+        targetCreatedAt = target.created_at.toISOString();
+      }
+      const job = await enqueueArchive(db(), actor, {
+        kind: "commit", importId, selectedPath: preview.selected_path, targetCreatedAt, input: payload
+      });
+      app.wakeArchiveQueue();
+      return ok(reply.header("Preference-Applied", "respond-async"), job, 202);
+    }
+    const result = await app.runFileTransfer(() => commitImport(db(), actor, importId, payload));
     return ok(reply, result);
   });
 
@@ -115,4 +144,3 @@ export async function registerAdminImportRoutes(app: FastifyInstance): Promise<v
     return ok(reply, { removed });
   });
 }
-

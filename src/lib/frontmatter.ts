@@ -15,7 +15,9 @@ const NEEDS_QUOTES = /^[\s]|[\s]$|[:#\-[\]{}&*!|>'"%@`,?]|^$|^(true|false|null|y
 
 export function quoteScalar(value: string): string {
   if (value === "") return '""';
-  if (NEEDS_QUOTES.test(value) || /[\n\r\t]/.test(value)) return JSON.stringify(value);
+  if (NEEDS_QUOTES.test(value) || /[\n\r\t]/.test(value) || typeof coerce(value) === "number") {
+    return JSON.stringify(value);
+  }
   return value;
 }
 

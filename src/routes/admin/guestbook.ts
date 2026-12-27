@@ -9,7 +9,7 @@ import {
   listGuestbook,
   saveReply,
   setGuestStatus
-} from "../../services/guestbook.js";
+} from "../../modules/guestbook/service.js";
 import { actorOf } from "./shared.js";
 
 export async function registerAdminGuestbookRoutes(app: FastifyInstance): Promise<void> {

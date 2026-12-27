@@ -16,7 +16,7 @@ import {
   readLogTail,
   type AppPendingRequest,
   type LogSource
-} from "../../src/services/logs.js";
+} from "../../src/modules/logs/service.js";
 
 const ACCESS: LogSource = { id: "nginx-access", label: "Web 访问", kind: "access", path: "/dev/null" };
 const ERROR: LogSource = { id: "nginx-error", label: "Web 错误", kind: "error", path: "/dev/null" };

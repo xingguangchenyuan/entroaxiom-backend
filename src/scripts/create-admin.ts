@@ -1,6 +1,6 @@
 import { loadConfig } from "../config.js";
 import { installTypeParsers, createDatabase, closeDatabase, createPool } from "../db/index.js";
-import { createAdminUser, findUserByUsername, updateAdminPassword } from "../services/users.js";
+import { createAdminUser, findUserByUsername, updateAdminPassword } from "../modules/admin/users.js";
 import { passwordPolicyProblems, ADMIN_PASSWORD_MIN_CHARS, ADMIN_PASSWORD_MAX_CHARS } from "../lib/password-policy.js";
 
 interface Args {

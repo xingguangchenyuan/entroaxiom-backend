@@ -92,7 +92,7 @@ before(async () => {
   const { createPool, installTypeParsers } = await import("../../src/db/index.js");
   const { runMigrations } = await import("../../src/db/migrator.js");
   const { buildApp } = await import("../../src/app.js");
-  const { createAdminUser } = await import("../../src/services/users.js");
+  const { createAdminUser } = await import("../../src/modules/admin/users.js");
 
   installTypeParsers();
   const config = loadConfig();
@@ -102,8 +102,7 @@ before(async () => {
   app = await buildApp({ config });
   await app.listen({ host: "127.0.0.1", port: HTTP_PORT });
 
-  const { getContext } = await import("../../src/context.js");
-  await createAdminUser(getContext().db, {
+  await createAdminUser(app.ctx.db, {
     username: "admin",
     password: PASSWORD,
     nickname: "站长",

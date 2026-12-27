@@ -16,6 +16,31 @@ export interface MigrationResult {
 }
 
 const FILE_PATTERN = /^(\d{4}_[A-Za-z0-9_-]+)\.sql$/;
+// 构建时与 SQL 文件逐一核对，运行时也能识别中间缺失的迁移。
+export const requiredMigrations = [
+  "0001_init", "0002_shelf_published_cover", "0003_members", "0004_publication", "0005_storage", "0006_public_read",
+  "0007_archive_jobs"
+];
+
+const requiredTables = [
+  "users", "sessions", "audit_logs", "articles", "article_versions", "published_article_snapshots",
+  "shelf_items", "published_shelf_snapshots", "publication_checks", "public_content_version",
+  "files", "file_references", "storage_cleanup", "imports", "import_assets", "archive_jobs",
+  "guestbook", "guestbook_replies", "moderation_rules", "moderation_evidence",
+  "members", "member_sessions", "member_favorites"
+];
+
+export async function hasRequiredSchemaVersion(pool: pg.Pool): Promise<boolean> {
+  const result = await pool.query<{ applied: boolean }>(
+    `select count(*) = cardinality($1::text[])
+         and not exists (
+           select 1 from unnest($2::text[]) as required(name) where to_regclass(required.name) is null
+         ) as applied
+       from schema_migrations where version = any($1::text[])`,
+    [requiredMigrations, requiredTables]
+  );
+  return result.rows[0]?.applied === true;
+}
 
 export async function loadMigrations(directory: string): Promise<MigrationFile[]> {
   const entries = await readdir(directory, { withFileTypes: true });
@@ -50,6 +75,7 @@ export async function runMigrations(pool: pg.Pool, directory: string): Promise<M
   const applied: string[] = [];
   const skipped: string[] = [];
   try {
+    await client.query("select pg_advisory_lock(42797, 1)");
     await client.query(
       `create table if not exists schema_migrations (
          version    text primary key,
@@ -90,7 +116,11 @@ export async function runMigrations(pool: pg.Pool, directory: string): Promise<M
       }
     }
   } finally {
-    client.release();
+    try {
+      await client.query("select pg_advisory_unlock(42797, 1)");
+    } finally {
+      client.release();
+    }
   }
   return { applied, skipped };
 }

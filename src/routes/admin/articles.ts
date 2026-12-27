@@ -16,14 +16,14 @@ import {
   listVersions,
   restoreVersion,
   saveArticle
-} from "../../services/articles.js";
+} from "../../modules/content/articles.js";
 import {
   changeArticleVisibility,
   checkArticle,
   publishArticle,
   unpublishArticle
-} from "../../services/article-publish.js";
-import { exportArticle } from "../../services/export.js";
+} from "../../modules/publication/articles.js";
+import { exportArticle } from "../../modules/imports/export.js";
 import { actorOf, contentRes, readDraft } from "./shared.js";
 
 function articleId(raw: string | null, title: string, res: ContentRes): string {
@@ -216,8 +216,11 @@ export async function registerAdminArticleRoutes(app: FastifyInstance): Promise<
       const id = pathId(request.params.id, "文章 ID");
       const source = queryString(request.query, "source") === "published" ? "published" : "working";
       const format = queryString(request.query, "format") === "zip" ? "zip" : "md";
-      const file = await exportArticle(db(), res, id, { source, format });
-      return okBinary(reply, file);
+      const sendExport = async () => {
+        const file = await exportArticle(db(), res, id, { source, format });
+        return okBinary(reply, file);
+      };
+      return format === "zip" ? app.runFileTransfer(sendExport) : sendExport();
     }
   );
 }

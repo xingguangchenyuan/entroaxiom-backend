@@ -1,5 +1,6 @@
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import type { AppConfig } from "../../config.js";
+import { PUBLIC_API, type FavoriteType } from "../../contracts/public.generated.js";
 import { getContext } from "../../context.js";
 import { AppError, errors, type FieldError } from "../../http/errors.js";
 import { ok } from "../../http/reply.js";
@@ -14,7 +15,6 @@ import {
   normalizeEmail,
   normalizeNickname
 } from "../../lib/member-policy.js";
-import { memberLoginLimiter, memberRegisterLimiter } from "../../lib/rate-limit.js";
 import {
   authenticateMember,
   registerMember,
@@ -22,7 +22,7 @@ import {
   revokeMemberSession,
   updateMemberProfile,
   type MemberSessionContext
-} from "../../services/members.js";
+} from "../../modules/members/service.js";
 import {
   FAVORITE_TYPES,
   MAX_FAVORITE_COUNT_IDS,
@@ -30,9 +30,8 @@ import {
   favoriteCounts,
   isFavoriteType,
   listFavorites,
-  removeFavorite,
-  type FavoriteType
-} from "../../services/favorites.js";
+  removeFavorite
+} from "../../modules/favorites/service.js";
 import { assertSameOrigin } from "../../plugins/auth.js";
 
 const REGISTER_MAX_PER_HOUR = 5;
@@ -41,6 +40,8 @@ const LOGIN_EMAIL_MAX_FAILURES = 10;
 const LOGIN_FAILURE_WINDOW_MS = 15 * 60_000;
 /** 收藏目标 ID 与 pathId 的上限一致，避免有人拿超长串打满计数接口。 */
 const MAX_FAVORITE_ID_CHARS = 120;
+const FAVORITE_PATH = PUBLIC_API.memberFavorites + "/:type/:id";
+type FavoriteRoute = { Params: { type: string; id: string } };
 
 function userAgentOf(request: FastifyRequest): string | null {
   const raw = request.headers["user-agent"];
@@ -118,6 +119,7 @@ function countIdsFromQuery(raw: unknown): string[] {
  * 与后台会话完全分离（cookie 名默认 mid），任何响应都不返回口令哈希、token 或 IP。
  */
 export async function registerPublicMemberRoutes(app: FastifyInstance): Promise<void> {
+  const { memberLogin: memberLoginLimiter, memberRegister: memberRegisterLimiter } = app.limiters;
   app.post("/api/public/auth/register", async (request, reply) => {
     assertSameOriginWrite(request);
     const config = getContext().config;
@@ -265,13 +267,13 @@ export async function registerPublicMemberRoutes(app: FastifyInstance): Promise<
     return ok(reply, { member });
   });
 
-  app.get("/api/public/favorites", async (request, reply) => {
+  app.get(PUBLIC_API.memberFavorites, async (request, reply) => {
     const session = await requireMember(request);
     return ok(reply, { items: await listFavorites(getContext().db, session.member.id) });
   });
 
-  app.put<{ Params: { type: string; id: string } }>(
-    "/api/public/favorites/:type/:id",
+  app.put<FavoriteRoute>(
+    FAVORITE_PATH,
     async (request, reply) => {
       assertSameOriginWrite(request);
       const session = await requireMember(request);
@@ -281,8 +283,8 @@ export async function registerPublicMemberRoutes(app: FastifyInstance): Promise<
     }
   );
 
-  app.delete<{ Params: { type: string; id: string } }>(
-    "/api/public/favorites/:type/:id",
+  app.delete<FavoriteRoute>(
+    FAVORITE_PATH,
     async (request, reply) => {
       assertSameOriginWrite(request);
       const session = await requireMember(request);
@@ -295,7 +297,7 @@ export async function registerPublicMemberRoutes(app: FastifyInstance): Promise<
   // 计数是纯聚合数字（不返回任何会员身份），前台详情页对访客也要显示「N 人收藏」，
   // 所以这里不要求登录：未登录的访客每打开一个详情页都会请求它，要求会话只会换来一串 401。
   app.get<{ Querystring: { type?: string; ids?: string } }>(
-    "/api/public/favorites/counts",
+    PUBLIC_API.favoriteCounts,
     async (request, reply) => {
       const typeRaw = typeof request.query.type === "string" ? request.query.type.trim() : "";
       if (!isFavoriteType(typeRaw)) {

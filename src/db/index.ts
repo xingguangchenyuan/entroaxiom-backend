@@ -66,15 +66,6 @@ export async function pagedTotal<T extends { total_count: string }>(
   return first.length > 0 ? Number(first[0].total_count) : 0;
 }
 
-export async function pingDatabase(pool: pg.Pool): Promise<void> {
-  const client = await pool.connect();
-  try {
-    await client.query("select 1");
-  } finally {
-    client.release();
-  }
-}
-
 export async function closeDatabase(db: Db, pool: pg.Pool): Promise<void> {
   await db.destroy();
   await pool.end().catch(() => undefined);

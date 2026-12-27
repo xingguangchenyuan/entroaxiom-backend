@@ -74,8 +74,8 @@ export const errors = {
   revisionConflict(currentRevision: number | null): AppError {
     return new AppError(409, "REVISION_CONFLICT", "这份内容已被更新的改动覆盖，请先对比后再保存", null, { currentRevision });
   },
-  fileInUse(details: unknown): AppError {
-    return new AppError(409, "FILE_IN_USE", "该文件仍被内容引用，无法删除", details);
+  fileInUse(details: unknown, message = "该文件仍被内容引用，无法删除"): AppError {
+    return new AppError(409, "FILE_IN_USE", message, details);
   },
   contentRejected(message: string): AppError {
     return new AppError(400, "CONTENT_REJECTED", message);

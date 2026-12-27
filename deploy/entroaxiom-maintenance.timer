@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Entroaxiom storage maintenance every 15 minutes
+
+[Timer]
+OnCalendar=*-*-* *:00/15:00
+Persistent=true
+Unit=entroaxiom-maintenance.service
+
+[Install]
+WantedBy=timers.target

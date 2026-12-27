@@ -1,0 +1,18 @@
+[Unit]
+Description=Entroaxiom periodic storage and publication cleanup
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=entroaxiom
+Group=entroaxiom
+WorkingDirectory=/srv/entroaxiom/api
+EnvironmentFile=/etc/entroaxiom/api.env
+ExecStart=/usr/bin/node dist/scripts/maintenance.js
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/srv/entroaxiom/shared
+UMask=0027
+TimeoutStartSec=10min

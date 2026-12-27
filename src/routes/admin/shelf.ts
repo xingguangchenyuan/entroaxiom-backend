@@ -7,17 +7,19 @@ import { assertValidId, slugify } from "../../lib/ids.js";
 import {
   changeShelfVisibility,
   checkShelfItem,
+  publishShelfItem,
+  unpublishShelfItem
+} from "../../modules/publication/shelf.js";
+import {
   createShelfItem,
   deleteShelfItem,
   getShelfView,
   listShelf,
-  publishShelfItem,
   saveShelfItem,
-  unpublishShelfItem,
   type ConsumeStatus,
   type ShelfDraftInput,
   type ShelfKind
-} from "../../services/shelf.js";
+} from "../../modules/shelf/service.js";
 import { actorOf } from "./shared.js";
 
 function readShelfDraft(input: Input): ShelfDraftInput {

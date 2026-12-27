@@ -65,10 +65,3 @@ export class RateLimiter {
     return this.hits.size;
   }
 }
-
-export const loginLimiter = new RateLimiter();
-export const guestbookLimiter = new RateLimiter();
-/** 前台会员注册：按 IP 5 次/小时（含失败尝试，避免刷号）。 */
-export const memberRegisterLimiter = new RateLimiter();
-/** 前台会员登录：IP 20 次/10 分钟 + 邮箱 10 次失败/15 分钟，两把尺子共用这一实例。 */
-export const memberLoginLimiter = new RateLimiter();

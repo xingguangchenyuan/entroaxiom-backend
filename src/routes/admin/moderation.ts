@@ -10,7 +10,7 @@ import {
   updateRule,
   type MatchField,
   type MatchMode
-} from "../../services/moderation.js";
+} from "../../modules/moderation/service.js";
 import { actorOf } from "./shared.js";
 
 function readFields(input: Input): MatchField[] {

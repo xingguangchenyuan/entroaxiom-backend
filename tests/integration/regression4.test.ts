@@ -124,7 +124,7 @@ before(async () => {
   const { createPool, installTypeParsers } = await import("../../src/db/index.js");
   const { runMigrations } = await import("../../src/db/migrator.js");
   const { buildApp } = await import("../../src/app.js");
-  const { createAdminUser } = await import("../../src/services/users.js");
+  const { createAdminUser } = await import("../../src/modules/admin/users.js");
 
   installTypeParsers();
   const config = loadConfig();
@@ -134,8 +134,7 @@ before(async () => {
   app = await buildApp({ config });
   await app.listen({ host: "127.0.0.1", port: HTTP_PORT });
 
-  const { getContext } = await import("../../src/context.js");
-  await createAdminUser(getContext().db, {
+  await createAdminUser(app.ctx.db, {
     username: "admin",
     password: PASSWORD,
     nickname: "站长",
@@ -161,8 +160,7 @@ after(async () => {
 });
 
 async function publicFiles(): Promise<Array<{ id: string; storage_key: string }>> {
-  const { getContext } = await import("../../src/context.js");
-  return getContext()
+  return app.ctx
     .db.selectFrom("files")
     .select(["id", "storage_key"])
     .where("visibility", "=", "public")
@@ -194,8 +192,7 @@ test("date 列按写入的日历日返回，存储层也不出现时区偏移", 
 
   // 直连数据库：装了 OID 1082 parser 之后 date 列是原样字符串，
   // 不会变成一个本地零点的 Date 再被格式化回去。
-  const { getContext } = await import("../../src/context.js");
-  const raw = await getContext()
+  const raw = await app.ctx
     .db.selectFrom("articles")
     .select(["date", "updated"])
     .where("id", "=", "it-r4-date")

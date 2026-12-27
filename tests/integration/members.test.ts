@@ -66,8 +66,7 @@ before(async () => {
   await app.listen({ host: "127.0.0.1", port: HTTP_PORT });
 
   // 收藏目标：公开/私密/草稿各来一份，覆盖四种资源类型的存在性校验
-  const { getContext } = await import("../../src/context.js");
-  const db = getContext().db;
+  const db = app.ctx.db;
   const now = new Date();
 
   const article = (id: string, resourceType: "notes" | "essays", visibility: "public" | "private", status: "draft" | "published") => ({
@@ -210,7 +209,7 @@ async function call(method: string, url: string, options: CallOptions = {}): Pro
 
 /** 注册限流是进程内状态：每个会注册的用例先清空，避免配额互相挤占。 */
 async function resetRegisterLimit(): Promise<void> {
-  const { memberRegisterLimiter } = await import("../../src/lib/rate-limit.js");
+  const memberRegisterLimiter = app.limiters.memberRegister;
   for (const ip of ["127.0.0.1", "::ffff:127.0.0.1", "::1"]) memberRegisterLimiter.reset(`register:${ip}`);
 }
 
@@ -309,8 +308,7 @@ test("弱口令返回 422，并且不会建出账号", async () => {
 });
 
 test("库里只存 Argon2id 哈希，没有明文口令", async () => {
-  const { getContext } = await import("../../src/context.js");
-  const row = await getContext()
+  const row = await app.ctx
     .db.selectFrom("members")
     .select(["password_hash"])
     .where("email", "=", MEMBER_EMAIL)

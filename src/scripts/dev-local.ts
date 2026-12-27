@@ -6,12 +6,11 @@ import { PGLiteSocketServer } from "@electric-sql/pglite-socket";
 import type { FastifyInstance } from "fastify";
 import { buildApp } from "../app.js";
 import { ConfigError, loadConfig, type AppConfig } from "../config.js";
-import { getContext } from "../context.js";
 import type { Db } from "../db/index.js";
 import { createPool, installTypeParsers } from "../db/index.js";
 import { runMigrations } from "../db/migrator.js";
-import { createMemberRecord } from "../services/members.js";
-import { createAdminUser } from "../services/users.js";
+import { createMemberRecord } from "../modules/members/service.js";
+import { createAdminUser } from "../modules/admin/users.js";
 
 /**
  * 本地联调入口：不需要安装 PostgreSQL，用 PGlite 在进程内起一个 Postgres 兼容端口，
@@ -56,7 +55,7 @@ interface SeededContent {
 
 /**
  * 演示数据：2 篇随笔 + 1 篇笔记 + 1 条书影音，全部 published + public，
- * 字段与 0001_init.sql、services/public.ts 的查询条件严格对应。
+ * 字段与 0001_init.sql、modules/public/read.ts 的查询条件严格对应。
  * 文章同时写 published_article_snapshots：公开详情读的是快照里的 public_body。
  */
 async function seedContent(db: Db, adminId: string): Promise<SeededContent> {
@@ -117,6 +116,7 @@ async function seedContent(db: Db, adminId: string): Promise<SeededContent> {
           updated_at: now,
           published_at: now,
           published_revision: 1,
+          published_content_revision: 1,
           created_by: adminId
         })
         .execute();
@@ -163,6 +163,7 @@ async function seedContent(db: Db, adminId: string): Promise<SeededContent> {
           updated_at: now,
           published_at: now,
           published_revision: 1,
+          published_content_revision: 1,
           created_by: adminId
         })
         .execute();
@@ -187,7 +188,7 @@ async function seedContent(db: Db, adminId: string): Promise<SeededContent> {
         .execute();
     }
 
-    await trx
+    const shelf = await trx
       .insertInto("shelf_items")
       .values({
         id: "demo-shelf-1",
@@ -212,7 +213,29 @@ async function seedContent(db: Db, adminId: string): Promise<SeededContent> {
         updated_at: now,
         published_at: now,
         published_revision: 1,
+        published_content_revision: 1,
         created_by: adminId
+      })
+      .returningAll()
+      .executeTakeFirstOrThrow();
+    await trx
+      .insertInto("published_shelf_snapshots")
+      .values({
+        id: shelf.id,
+        kind: shelf.kind,
+        title: shelf.title,
+        creator: shelf.creator,
+        year: shelf.year,
+        rating: shelf.rating,
+        status: shelf.status,
+        date: shelf.date,
+        tags: shelf.tags,
+        quote: shelf.quote,
+        review: shelf.review,
+        cover: null,
+        link: shelf.link,
+        published_at: now,
+        published_revision: shelf.revision
       })
       .execute();
   });
@@ -288,7 +311,7 @@ async function main(): Promise<void> {
     }
 
     app = await buildApp({ config });
-    const seeded = await seed(getContext().db, config);
+    const seeded = await seed(app.ctx.db, config);
     await app.listen({ host: config.host, port: config.port });
 
     const base = `http://127.0.0.1:${config.port}`;

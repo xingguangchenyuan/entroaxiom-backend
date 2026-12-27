@@ -16,7 +16,7 @@ EnvironmentFile=/etc/entroaxiom/api.env
 # 属于 entroaxiom 的运行时目录，锁文件放在里面（tmpfs，重启即清空）。
 RuntimeDirectory=entroaxiom
 RuntimeDirectoryMode=0750
-ExecStart=/usr/bin/flock -w 3600 /run/entroaxiom/backup.lock /srv/entroaxiom/api/deploy/backup.sh
+ExecStart=/usr/bin/flock -w 3600 /run/entroaxiom/backup.lock /usr/bin/bash /srv/entroaxiom/api/deploy/backup.sh
 Nice=10
 IOSchedulingClass=best-effort
 IOSchedulingPriority=7

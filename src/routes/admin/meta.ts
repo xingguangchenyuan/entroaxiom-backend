@@ -2,7 +2,7 @@ import type { FastifyInstance } from "fastify";
 import { getContext } from "../../context.js";
 import { ok } from "../../http/reply.js";
 import { queryString } from "../../http/validation.js";
-import { getContentOptions, getDashboard } from "../../services/dashboard.js";
+import { getContentOptions, getDashboard } from "../../modules/admin/dashboard.js";
 import { contentRes } from "./shared.js";
 
 export async function registerAdminMetaRoutes(app: FastifyInstance): Promise<void> {

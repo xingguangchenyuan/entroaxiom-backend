@@ -5,11 +5,10 @@ import { errors } from "../../http/errors.js";
 import { ok } from "../../http/reply.js";
 import { Input } from "../../http/validation.js";
 import { hmacSha256Hex, randomToken } from "../../lib/crypto.js";
-import { loginLimiter } from "../../lib/rate-limit.js";
 import { burnPasswordCheck, verifyPassword } from "../../lib/passwords.js";
-import { writeAudit } from "../../services/audit.js";
-import { createSession, resolveSession, revokeSession, rotateSession } from "../../services/sessions.js";
-import { findUserByUsername } from "../../services/users.js";
+import { writeAudit } from "../../modules/audit/write.js";
+import { createSession, resolveSession, revokeSession, rotateSession } from "../../modules/admin/sessions.js";
+import { findUserByUsername } from "../../modules/admin/users.js";
 
 const LOGIN_WINDOW_MS = 5 * 60_000;
 const LOGIN_MAX_FAILURES = 10;
@@ -51,6 +50,7 @@ function clientTokens() {
 }
 
 export async function registerAdminAuthRoutes(app: FastifyInstance): Promise<void> {
+  const loginLimiter = app.limiters.login;
   app.post("/api/admin/login", async (request, reply) => {
     const config = getContext().config;
     const db = getContext().db;

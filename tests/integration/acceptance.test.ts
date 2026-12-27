@@ -40,7 +40,7 @@ before(async () => {
   const { createPool, installTypeParsers } = await import("../../src/db/index.js");
   const { runMigrations } = await import("../../src/db/migrator.js");
   const { buildApp } = await import("../../src/app.js");
-  const { createAdminUser } = await import("../../src/services/users.js");
+  const { createAdminUser } = await import("../../src/modules/admin/users.js");
 
   installTypeParsers();
   const config = loadConfig();
@@ -50,8 +50,7 @@ before(async () => {
   app = await buildApp({ config });
   await app.listen({ host: "127.0.0.1", port: 5598 });
 
-  const { getContext } = await import("../../src/context.js");
-  await createAdminUser(getContext().db, {
+  await createAdminUser(app.ctx.db, {
     username: "admin",
     password: PASSWORD,
     nickname: "站长",
@@ -88,6 +87,26 @@ test("healthz 与 readyz 可用", async () => {
   assert.equal(health.status, 200);
   const ready = await call("GET", "/readyz", { withCookie: false });
   assert.equal(ready.status, 200);
+});
+
+test("就绪检查拒绝缺失中间迁移或业务表的数据库，修复后恢复就绪", async () => {
+  const { pool } = app.ctx;
+  for (const change of [
+    "delete from schema_migrations where version = '0003_members'",
+    "alter table member_favorites rename to offline_favorites",
+    "alter table file_references rename to offline_references"
+  ]) {
+    // 本套件的 PGlite 只有一个连接，事务回滚会恢复测试结构。
+    await pool.query("begin");
+    try {
+      await pool.query(change);
+      assert.equal((await call("GET", "/healthz")).status, 200);
+      assert.equal((await call("GET", "/readyz")).status, 503);
+    } finally {
+      await pool.query("rollback");
+    }
+    assert.equal((await call("GET", "/readyz")).status, 200);
+  }
 });
 
 test("错误口令返回 401 INVALID_CREDENTIALS", async () => {
